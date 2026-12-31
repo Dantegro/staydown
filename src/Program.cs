@@ -1,0 +1,150 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Windows;
+using System.Windows.Markup;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using Forms = System.Windows.Forms;
+
+namespace StayDown
+{
+    public static class Program
+    {
+        const string ShowSignal = "Local\\StayDown.Show";
+        public static bool Exiting;
+
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            try
+            {
+                if (args.Length > 0 && args[0] == "--admin") return AdminTask(args);
+                return RunApp(args.Contains("--background"));
+            }
+            catch (Exception e) { Store.Log(e); return 1; }
+        }
+
+        // Runs as a separate, elevated copy: the only code that can end a session or change the schedule
+        static int AdminTask(string[] args)
+        {
+            if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) return 5;
+            if (args[1] == "end")
+            {
+                foreach (string f in Directory.GetFiles(Store.Sessions)) File.Delete(f);
+                Schedule s = Store.LoadSchedule();
+                long skip = long.Parse(args[2], CultureInfo.InvariantCulture);
+                if (skip > DateTime.UtcNow.Ticks) { s.SkipUntilTicks = skip; Store.Write(Store.ScheduleFile, Store.ToJson(s)); }
+                return 0;
+            }
+            if (args[1] == "schedule")
+            {
+                string json = Encoding.UTF8.GetString(Convert.FromBase64String(args[2]));
+                Rules.CheckSchedule(Store.FromJson<Schedule>(json));
+                Store.Write(Store.ScheduleFile, json);
+                return 0;
+            }
+            return 2;
+        }
+
+        static int RunApp(bool background)
+        {
+            if (background && Store.HasQuit && Rules.Active(Store.LoadSessions(), Store.LoadSchedule(), DateTime.UtcNow).Count == 0) return 0;
+            bool first;
+            using (Mutex one = Lock(out first))
+            {
+                // Any program can take the lock's name, so only step aside for a real copy of the app
+                if (!first && Win.OtherCopyRunning()) { if (!background) SignalShow(); return 0; }
+                using (EventWaitHandle show = ListenForShow()) return RunFirst(background, show);
+            }
+        }
+
+        static Mutex Lock(out bool first)
+        {
+            try { return new Mutex(true, "Local\\StayDown", out first); }
+            catch (Exception e) { Store.Log(e); first = false; return null; }      // the name is taken by something else
+        }
+
+        static void SignalShow()
+        {
+            try { using (EventWaitHandle show = EventWaitHandle.OpenExisting(ShowSignal)) show.Set(); }
+            catch (Exception e) { Store.Log(e); }
+        }
+
+        // Null if another program already holds the name. The app then runs without it, and opens from the tray.
+        static EventWaitHandle ListenForShow()
+        {
+            try
+            {
+                bool created;
+                EventWaitHandle show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignal, out created);
+                if (created) return show;
+                show.Dispose();
+            }
+            catch (Exception e) { Store.Log(e); }
+            return null;
+        }
+
+        static int RunFirst(bool background, EventWaitHandle show)
+        {
+            Store.HasQuit = false;
+            // Otherwise clock times stay on the old time zone after travelling
+            SystemEvents.TimeChanged += delegate { TimeZoneInfo.ClearCachedData(); };
+
+            Application app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            app.DispatcherUnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e) { Store.Log(e.Exception); e.Handled = true; };
+            app.SessionEnding += delegate { Exiting = true; };
+            app.Resources = (ResourceDictionary)XamlReader.Parse(Look.Styles);
+
+            MainWindow win = new MainWindow();
+            if (show != null) ThreadPool.RegisterWaitForSingleObject(show, delegate { win.Dispatcher.BeginInvoke(new Action(win.Reveal)); }, null, -1, false);
+
+            using (Forms.NotifyIcon tray = new Forms.NotifyIcon())
+            {
+                using (Stream ico = Assembly.GetExecutingAssembly().GetManifestResourceStream("app.ico"))
+                    tray.Icon = new System.Drawing.Icon(ico, Forms.SystemInformation.SmallIconSize);
+                Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip { ShowImageMargin = false };
+                menu.Items.Add("Open StayDown", null, delegate { win.Reveal(); });
+                Forms.ToolStripItem quit = menu.Items.Add("", null, delegate { win.Quit(); });
+                menu.Opening += delegate { quit.Text = win.QuitText; quit.Enabled = win.CanQuit; };
+                quit.Text = "Quit";
+                tray.ContextMenuStrip = menu;
+                tray.MouseClick += delegate(object s, Forms.MouseEventArgs e) { if (e.Button == Forms.MouseButtons.Left) win.Reveal(); };
+                tray.Visible = true;
+                win.Connect(delegate(string tip) { tray.Text = tip; }, delegate(string title, string text) { tray.ShowBalloonTip(6000, title, text, Forms.ToolTipIcon.None); });
+                if (!background || win.FirstRun) win.Reveal();
+                app.Run();
+                tray.Visible = false;
+            }
+            return 0;
+        }
+
+        // Asks Windows for an admin sign-in, runs the elevated copy, then reports back on the UI thread
+        public static void RunAsAdmin(string arguments, Dispatcher ui, Action<bool> done)
+        {
+            string exe = Assembly.GetExecutingAssembly().Location;
+            Thread t = new Thread(delegate()
+            {
+                bool ok = false;
+                try
+                {
+                    using (Process p = Process.Start(new ProcessStartInfo(exe, "--admin " + arguments) { UseShellExecute = true, Verb = "runas" }))
+                    { p.WaitForExit(); ok = p.ExitCode == 0; }
+                }
+                catch (Win32Exception) { }                  // prompt was cancelled or refused
+                catch (Exception e) { Store.Log(e); }
+                ui.BeginInvoke(new Action(delegate { done(ok); }));
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Start();
+        }
+    }
+}
