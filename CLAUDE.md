@@ -1,6 +1,6 @@
 # StayDown
 
-Windows tray app that keeps chosen apps minimized (never closed) for a set time or on a weekly schedule. Built first for the author's own daily use, with a public release at staydown.app as a later possibility. Judge changes by the author's own use first, but don't hard-code anything specific to one PC or person. Personal details stay out of this repo.
+Windows tray app that keeps chosen apps minimized (never closed) for a set time or on a weekly schedule. Built first for the author's own daily use, with a public release at staydown.app as a later possibility. The repo is public and people will read it as an example of the author's work, so keep code and docs presentable. Judge changes by the author's own use first, but don't hard-code anything specific to one PC or person. Personal details stay out of this repo.
 
 ## Design rules
 - Starting a block is easy; weakening one is hard. Ending a running block early, or changing the live schedule or a preset it uses, needs admin. Anything new (settings, quit, updates, imports) must not open a way around that from a standard account.
@@ -17,7 +17,7 @@ Windows tray app that keeps chosen apps minimized (never closed) for a set time 
 - The scheduled task starts the app every minute. Quit leaves a volatile registry key, so that relaunch exits unless a block is due.
 
 ## Testing
-- A dev build shares its data folders and single-instance lock with the installed app, so running it only brings the installed one to the front. To test, build a copy of `src` with the `StayDown` folder, registry and `Local\\` names in `Store.cs` and `Program.cs` changed.
+- A dev build shares its data folders and single-instance lock with the installed app, so running it only brings the installed one to the front. To test, build a copy of `src` with the `StayDown` folder, registry and `Local\\` names in `Store.cs`, `Program.cs` and `Win.cs` changed. Point its `Shared` and `Mine` folders at the temp folder, so cleaning up doesn't touch ProgramData or AppData.
 - Keep test blocks under a minute, and aim them at a dummy app. A running block can't be killed without admin.
 - UI Automation inflates the app's CPU use. Measure CPU without it attached.
 
