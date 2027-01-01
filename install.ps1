@@ -103,7 +103,11 @@ foreach ($rule in @(@($data, $common), @($sessions, "$common(A;;0x100002;;;$sid)
 # 3. Swap it in
 Stop-Everything
 [void](New-Item -ItemType Directory -Path $dir -Force)
-Copy-Item -LiteralPath $built -Destination $exe -Force
+# The old exe can stay locked for a moment after it stops, and giving up here would leave nothing installed
+for ($try = 1; ; $try++) {
+    try { Copy-Item -LiteralPath $built -Destination $exe -Force; break }
+    catch { if ($try -eq 10) { throw }; Start-Sleep -Milliseconds 500 }
+}
 
 # A schedule the user owns was planted: the app only writes it as admin
 $schedule = Join-Path $data 'schedule.json'
@@ -118,7 +122,8 @@ $triggers = @(
     $everyMinute
 )
 $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
+# Tasks run below normal priority unless told otherwise, so a busy game could slow the app down. 5 is normal.
+$settings = New-ScheduledTaskSettingsSet -Priority 5 -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 [void](Register-ScheduledTask -TaskName $task -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force)
 
@@ -126,7 +131,8 @@ $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -Execution
 #    It runs as SYSTEM for a moment each minute, and only ever starts this exe, which a standard account can't change.
 $guardAction = New-ScheduledTaskAction -Execute $exe -Argument "--guard $sid"
 $system = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
-$brief = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+# Same priority as above, because the app takes it over when the guard starts it
+$brief = New-ScheduledTaskSettingsSet -Priority 5 -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 [void](Register-ScheduledTask -TaskName $guard -Action $guardAction -Trigger $everyMinute -Principal $system -Settings $brief -Force)
 

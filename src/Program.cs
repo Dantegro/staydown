@@ -43,9 +43,10 @@ namespace StayDown
             if (!Store.Dev && !new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) return 5;
             if (args[1] == "end")
             {
-                foreach (string f in Directory.GetFiles(Store.Sessions, "*.json")) File.Delete(f);
                 Schedule s = Store.LoadSchedule();
                 long skip = long.Parse(args[2], CultureInfo.InvariantCulture);
+                if (skip > DateTime.UtcNow.Ticks && Store.ScheduleUnread) return 3;      // saving would replace it with an empty one. Before deleting, so a failure changes nothing.
+                foreach (string f in Directory.GetFiles(Store.Sessions, "*.json")) File.Delete(f);
                 if (skip > DateTime.UtcNow.Ticks) { s.SkipUntilTicks = skip; Store.Write(Store.ScheduleFile, Store.ToJson(s)); }
                 return 0;
             }
@@ -138,21 +139,21 @@ namespace StayDown
             return 0;
         }
 
-        // Asks Windows for an admin sign-in, runs the elevated copy, then reports back on the UI thread
-        public static void RunAsAdmin(string arguments, Dispatcher ui, Action<bool> done)
+        // Asks Windows for an admin sign-in, runs the elevated copy, then reports back on the UI thread: whether someone signed in, and whether it worked
+        public static void RunAsAdmin(string arguments, Dispatcher ui, Action<bool, bool> done)
         {
             string exe = Assembly.GetExecutingAssembly().Location;
             Thread t = new Thread(delegate()
             {
-                bool ok = false;
+                bool signedIn = true, ok = false;
                 try
                 {
                     using (Process p = Process.Start(new ProcessStartInfo(exe, "--admin " + arguments) { UseShellExecute = true, Verb = Store.Dev ? "" : "runas" }))
                     { p.WaitForExit(); ok = p.ExitCode == 0; }
                 }
-                catch (Win32Exception) { }                  // prompt was cancelled or refused
+                catch (Win32Exception e) { signedIn = e.NativeErrorCode != 1223; if (signedIn) Store.Log(e); }      // 1223: the prompt was cancelled or refused
                 catch (Exception e) { Store.Log(e); }
-                ui.BeginInvoke(new Action(delegate { done(ok); }));
+                ui.BeginInvoke(new Action(delegate { done(signedIn, ok); }));
             });
             t.SetApartmentState(ApartmentState.STA);
             t.IsBackground = true;

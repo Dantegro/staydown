@@ -9,6 +9,8 @@ Windows tray app that keeps chosen apps minimized (never closed) for a set time 
 - The process guard is on from startup, not just during blocks. Otherwise a copy frozen beforehand would sleep through a scheduled block while relaunches step aside for it.
 - Read JSON only through `Store.FromJson`. Its depth limit stops a junk file from crashing the app past any `catch`.
 - Aim to beat an impulse from a standard account, not someone writing code against the app, which runs as the same user. Ask before adding another big part to close a gap.
+- Extending a timer adds a second file with the same id, and `Rules.Merge` joins them. Joining may only make a block stricter, because the user can add files too.
+- Break time is fixed before a block starts. It's paid for in 30-second slices, each an empty `*.break` file written before the slice is used. Never add a record that gives time back: a standard account could write one.
 - A preset is a chosen list. Apps that aren't on it are left alone on purpose.
 - Minimize only. Never close or kill a user's apps.
 - It must run in the user's own session, because a SYSTEM service can't touch windows on the desktop.
@@ -32,5 +34,7 @@ Accepted, so don't report them as new.
 - To build while a dev copy is running, add `-o` with a folder outside the repo. Don't move `obj` as well, or the build picks up the generated files in `src/obj` and fails on duplicate attributes.
 - A Release build shares its data and lock with the installed app, so running it only brings that one to the front.
 - Keep test blocks under a minute, and aim them at a dummy app. Outside a dev build, a running block can't be killed without admin.
+- Killing a dev copy leaves its test block saved, and the next run picks it up. Let it finish or press "End now" before the next test.
 - The guard only works as SYSTEM, so a dev build can't test it end to end. Call `Guard.Start` by reflection with your own token to test the launch.
 - UI Automation inflates the app's CPU use. Measure CPU without it attached.
+- `taskkill` without `/F` only hides the dev window, which is right. Start the exe again to bring it back.

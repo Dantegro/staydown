@@ -24,6 +24,8 @@ namespace StayDown
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Box box);
+        [StructLayout(LayoutKind.Sequential)] struct Box { public int Left, Top, Right, Bottom; }
         [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access, bool inherit, uint id);
         [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
@@ -84,12 +86,29 @@ namespace StayDown
 
         static bool IsMainWindow(IntPtr h)
         {
+            if (!IsRealWindow(h)) return false;
+            // Dialogs hide together with the window that owns them, but one opened after that stays up.
+            // So does one that only has helpers above it, because those are never minimized.
+            for (IntPtr owner = GetWindow(h, 4); owner != IntPtr.Zero && IsWindowVisible(owner) && !IsIconic(owner); owner = GetWindow(owner, 4))
+                if (IsRealWindow(owner)) return false;
+            return true;
+        }
+
+        static bool IsRealWindow(IntPtr h)
+        {
             if (!IsWindowVisible(h) || IsHiddenStoreWindow(h)) return false;
             // Most windows without a title are helpers nobody sees, unless they have a minimize button
-            if (GetWindowTextLength(h) == 0 && (GetWindowLong(h, -16) & 0x20000) == 0) return false;
-            // Dialogs hide together with the window that owns them, but one opened after that stays up
-            IntPtr owner = GetWindow(h, 4);
-            return owner == IntPtr.Zero || !IsWindowVisible(owner) || IsIconic(owner);
+            return GetWindowTextLength(h) > 0 || (GetWindowLong(h, -16) & 0x20000) != 0 || IsBigAndBare(h);
+        }
+
+        // A borderless player or game can have no title either. Overlays that can't be clicked don't count.
+        static bool IsBigAndBare(IntPtr h)
+        {
+            const int Transparent = 0x20, ToolWindow = 0x80, NoActivate = 0x8000000;
+            int cloaked; Box b;
+            return (GetWindowLong(h, -20) & (Transparent | ToolWindow | NoActivate)) == 0 && GetWindow(h, 4) == IntPtr.Zero
+                && (DwmGetWindowAttribute(h, 14, out cloaked, 4) != 0 || cloaked == 0)
+                && (IsIconic(h) || GetWindowRect(h, out b) && b.Right - b.Left >= 400 && b.Bottom - b.Top >= 300);
         }
 
         // A suspended Store app leaves windows behind that count as visible, but Windows doesn't draw them ("cloaked").
@@ -114,7 +133,7 @@ namespace StayDown
 
         static string Match(Targets targets, IntPtr h, uint pid) { return targets.Match(pid) ?? targets.Match(StoreApp(h)); }
 
-        // Dialogs put down on their own, with their process. They have no taskbar button, and the app behind one can't be used until it's back.
+        // Windows put down that have no taskbar button to bring them back with, like dialogs, and their process
         static readonly Dictionary<IntPtr, uint> dialogs = new Dictionary<IntPtr, uint>();
 
         // Call on every tick. Brings back the dialogs of apps that are no longer kept down.
@@ -125,6 +144,7 @@ namespace StayDown
                 uint pid; GetWindowThreadProcessId(d.Key, out pid);
                 bool same = pid == d.Value;      // or it has closed, and Windows may have reused its handle
                 if (same && Match(targets, d.Key, pid) != null) continue;
+                if (same && IsIconic(d.Key) && !IsWindowVisible(d.Key)) continue;      // hidden with the window that owns it, so wait until that's back
                 if (same && IsIconic(d.Key)) ShowWindowAsync(d.Key, 4);      // without taking the focus
                 dialogs.Remove(d.Key);
             }
@@ -142,8 +162,9 @@ namespace StayDown
                 // Minimized ones are checked too, so their exe is known before anyone renames it
                 string name = Match(targets, h, pid);
                 if (name == null || IsIconic(h)) return true;
-                IntPtr owner = GetWindow(h, 4);
-                if (IsWindowVisible(owner) && IsIconic(owner)) dialogs[h] = pid;
+                const int ToolWindow = 0x80, AppWindow = 0x40000;
+                int style = GetWindowLong(h, -20);
+                if ((style & AppWindow) == 0 && (GetWindow(h, 4) != IntPtr.Zero || (style & ToolWindow) != 0)) dialogs[h] = pid;
                 ShowWindowAsync(h, 6); caught = name;
                 return true;
             }, IntPtr.Zero);

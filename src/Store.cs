@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Xml;
@@ -84,6 +86,15 @@ namespace StayDown
             }
         }
 
+        // What the home screen was last set to, kept with the presets
+        public static string LastId;
+        public static int LastMinutes;
+
+        // Whether the schedule or a block's file was there but couldn't be read the last time each was loaded
+        static bool scheduleUnread, sessionsUnread;
+        public static bool ScheduleUnread { get { return scheduleUnread; } }
+        public static bool Unread { get { return scheduleUnread || sessionsUnread; } }
+
         public static List<Preset> LoadPresets(out bool first, out string notice)
         {
             notice = null;
@@ -93,7 +104,12 @@ namespace StayDown
             List<Preset> list = null;
             if (!first)
             {
-                try { list = FromJson<PresetFile>(Read(PresetsFile)).Presets; }
+                try
+                {
+                    PresetFile saved = FromJson<PresetFile>(Read(PresetsFile));
+                    list = saved.Presets; LastId = saved.LastId;
+                    if (saved.LastMinutes > 0 && saved.LastMinutes <= Rules.MaxMinutes) LastMinutes = saved.LastMinutes;
+                }
                 catch (Exception e)
                 {
                     Log(e); notice = "Your saved presets couldn\u2019t be read, so the list is empty.";
@@ -118,11 +134,12 @@ namespace StayDown
             return list;
         }
 
-        public static void SavePresets(List<Preset> list) { Write(PresetsFile, ToJson(new PresetFile { Presets = list })); }
+        public static void SavePresets(List<Preset> list) { Write(PresetsFile, ToJson(new PresetFile { Presets = list, LastId = LastId, LastMinutes = LastMinutes })); }
 
         public static Schedule LoadSchedule()
         {
             Schedule s = null;
+            scheduleUnread = false;
             try
             {
                 if (File.Exists(ScheduleFile))
@@ -132,7 +149,7 @@ namespace StayDown
                     Rules.CheckSchedule(s);
                 }
             }
-            catch (Exception e) { Log(e); s = null; }
+            catch (Exception e) { Log(e); s = null; scheduleUnread = true; }
             return s ?? new Schedule { TimeZone = TimeZoneInfo.Local.Id, Slots = new List<Slot>() };
         }
 
@@ -140,6 +157,7 @@ namespace StayDown
         public static List<Session> LoadSessions()
         {
             List<Session> list = new List<Session>();
+            sessionsUnread = false;
             if (!Directory.Exists(Sessions)) return list;
             foreach (string f in Directory.GetFiles(Sessions, "*.json"))
             {
@@ -147,11 +165,32 @@ namespace StayDown
                 {
                     Session s = FromJson<Session>(Read(f));
                     if (s.Apps != null) s.Apps.RemoveAll(string.IsNullOrWhiteSpace);      // the user can add files here, so expect anything
-                    if (s.Apps != null && s.Apps.Count > 0 && s.EndTicks <= DateTime.MaxValue.Ticks) list.Add(s);
+                    if (s.Apps != null && s.Apps.Count > 0 && s.EndTicks <= DateTime.MaxValue.Ticks)
+                    {
+                        if (string.IsNullOrEmpty(s.Id)) s.Id = IOPath.GetFileNameWithoutExtension(f);      // from before timers could be extended
+                        list.Add(s);
+                    }
                 }
+                catch (IOException e) { Log(e); sessionsUnread = true; }      // held open by another program, unlike junk, which stays junk
                 catch (Exception e) { Log(e); }
             }
-            return list;
+            return Rules.Merge(list);
+        }
+
+        // Break time is paid for in slices, before it's used. Each one is an empty file named after its block, because the user can
+        // add files there but not delete them. So no crash, restart or locked file can win any of it back.
+        public const int SliceSeconds = 30;
+
+        static string BreakName(string block)
+        {
+            using (SHA256 sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(block)), 0, 16).Replace("-", "");
+        }
+
+        public static int SlicesUsed(string block) { return Directory.GetFiles(Sessions, BreakName(block) + ".*.break").Length; }
+
+        public static void UseSlice(string block)
+        {
+            new FileStream(IOPath.Combine(Sessions, BreakName(block) + "." + Guid.NewGuid().ToString("N") + ".break"), FileMode.CreateNew, FileAccess.Write).Dispose();
         }
 
         // Only the guard has the rights for this. It waits a day, in case the PC started up with its clock wrong.
@@ -168,6 +207,14 @@ namespace StayDown
                     catch (Exception) { end = File.GetLastWriteTimeUtc(f).Ticks; }      // junk, or still being written
                     if (end < utcNow.AddDays(-1).Ticks) File.Delete(f);
                 }
+                catch (Exception e) { Log(e); }
+            }
+            // A scheduled block lasts a day at most, but a timer can be extended for as long as you like
+            HashSet<string> timers = new HashSet<string>(LoadSessions().Select(s => BreakName("timer " + s.Id)));
+            if (sessionsUnread) return;
+            foreach (string f in Directory.GetFiles(Sessions, "*.break"))
+            {
+                try { if (File.GetLastWriteTimeUtc(f) < utcNow.AddDays(-3) && !timers.Contains(IOPath.GetFileName(f).Split('.')[0])) File.Delete(f); }
                 catch (Exception e) { Log(e); }
             }
         }

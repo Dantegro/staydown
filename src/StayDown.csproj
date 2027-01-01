@@ -12,7 +12,7 @@
     <RootNamespace>StayDown</RootNamespace>
     <Product>StayDown</Product>
     <AssemblyTitle>StayDown</AssemblyTitle>
-    <Version>2.2.0</Version>
+    <Version>2.3.0</Version>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <!-- Keep the build to a single StayDown.exe -->
     <DebugType>embedded</DebugType>

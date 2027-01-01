@@ -65,7 +65,8 @@ namespace StayDown
             { "ms-teams", "Teams" }, { "outlook", "Outlook" }, { "olk", "Outlook" },
             { "winword", "Word" }, { "excel", "Excel" }, { "powerpnt", "PowerPoint" },
             { "Code", "VS Code" }, { "devenv", "Visual Studio" },
-            { "mspaint", "Paint" }, { "vlc", "VLC" },
+            { "mspaint", "Paint" }, { "vlc", "VLC" }, { "obs64", "OBS Studio" },
+            { "claude", "Claude" }, { "slack", "Slack" }, { "WhatsApp.Root", "WhatsApp" },
             { "EADesktop", "EA app" }, { "upc", "Ubisoft Connect" }, { "GalaxyClient", "GOG Galaxy" },
             { "RobloxPlayerBeta", "Roblox" }, { "VALORANT-Win64-Shipping", "Valorant" }, { "FortniteClient-Win64-Shipping", "Fortnite" },
             { "LeagueClientUx", "League of Legends" }, { "League of Legends", "League of Legends" }      // the client, then the game
@@ -130,6 +131,24 @@ namespace StayDown
             if (t.Apps == null || t.Apps.Count == 0 || string.IsNullOrEmpty(t.Name)) throw new UserError("Choose a preset for every time.");
             if (t.Days == null || t.Days.Count == 0 || t.Days.Any(d => !Days.Contains(d))) throw new UserError("Pick at least one day for " + t.Name + ".");
             if (ParseTime(t.Start) == ParseTime(t.End)) throw new UserError(t.Name + " starts and ends at the same time.");
+            if (t.Break < 0 || t.Break >= SlotMinutes(t)) throw new UserError("The break time for " + t.Name + " has to be shorter than the block.");
+        }
+
+        public static int SlotMinutes(Slot t)
+        {
+            int length = (int)(ParseTime(t.End) - ParseTime(t.Start)).TotalMinutes;
+            return length > 0 ? length : length + 24 * 60;      // runs past midnight
+        }
+
+        // Joins a timer with the files that extended it. The user can add files too, so joining may only ever make a block stricter.
+        public static List<Session> Merge(IEnumerable<Session> all)
+        {
+            return all.GroupBy(s => s.Id).Select(g => g.Count() == 1 ? g.First() : new Session
+            {
+                Id = g.Key, PresetId = g.First().PresetId, Name = g.First().Name, Mute = g.Any(s => s.Mute), EndTicks = g.Max(s => s.EndTicks), Break = g.Min(s => s.Break),
+                Apps = g.SelectMany(s => s.Apps).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                Files = g.Where(s => s.Files != null).SelectMany(s => s.Files).Where(f => f != null).GroupBy(f => f.Name + "|" + f.Print).Select(f => f.First()).ToList()
+            }).ToList();
         }
 
         public static bool IsValid(Slot t)
@@ -142,7 +161,7 @@ namespace StayDown
             List<Block> found = new List<Block>();
             foreach (Session s in sessions)
                 if (s.EndTicks > utcNow.Ticks)
-                    found.Add(new Block { Name = s.Name, Apps = s.Apps, Files = s.Files, Mute = s.Mute, End = new DateTime(s.EndTicks, DateTimeKind.Utc) });
+                    found.Add(new Block { Key = "timer " + s.Id, Break = s.Break, Name = s.Name, Apps = s.Apps, Files = s.Files, Mute = s.Mute, End = new DateTime(s.EndTicks, DateTimeKind.Utc) });
             if (!sched.On || sched.SkipUntilTicks > utcNow.Ticks) return found;
 
             TimeZoneInfo zone = Zone(sched.TimeZone);
@@ -157,8 +176,14 @@ namespace StayDown
                     if (!t.Days.Contains(day.DayOfWeek.ToString().Substring(0, 3))) continue;
                     DateTime end = ToUtc(day + b, zone);
                     if (utcNow >= ToUtc(day + a, zone) && utcNow < end)
-                        found.Add(new Block { Name = t.Name, Apps = t.Apps, Files = t.Files, Mute = t.Mute, End = end, Scheduled = true });
+                        found.Add(new Block { Key = "slot " + t.PresetId + " " + t.Start + " " + end.Ticks, Break = t.Break, Name = t.Name, Apps = t.Apps, Files = t.Files, Mute = t.Mute, End = end, Scheduled = true });
                 }
+            }
+            // Breaks are tracked by key, so the same time added twice gets the stricter of its two limits
+            foreach (IGrouping<string, Block> same in found.GroupBy(b => b.Key).Where(g => g.Count() > 1).ToList())
+            {
+                int least = same.Min(b => b.Break);
+                foreach (Block b in same) b.Break = least;
             }
             return found;
         }
@@ -172,13 +197,16 @@ namespace StayDown
         }
 
         // The next scheduled start after now, as a block whose End is the start time (UTC). Null if there is none.
-        public static Block Next(Schedule sched, DateTime utcNow)
+        public static Block Next(Schedule sched, DateTime utcNow) { return NextAll(sched, utcNow).FirstOrDefault(); }
+
+        // The same, with every block that starts at that time
+        public static List<Block> NextAll(Schedule sched, DateTime utcNow)
         {
-            if (!sched.On) return null;
+            List<Block> best = new List<Block>();
+            if (!sched.On) return best;
             TimeZoneInfo zone = Zone(sched.TimeZone);
             DateTime today = TimeZoneInfo.ConvertTimeFromUtc(utcNow, zone).Date;
             DateTime skip = new DateTime(Math.Max(0, Math.Min(sched.SkipUntilTicks, DateTime.MaxValue.Ticks)), DateTimeKind.Utc);
-            Block best = null;
             foreach (Slot t in sched.Slots)
                 for (int ahead = -1; ahead <= 7; ahead++)
                 {
@@ -189,7 +217,9 @@ namespace StayDown
                     DateTime start = ToUtc(day + a, zone);
                     if (ToUtc(day + b, zone) <= skip) continue;      // ended early by an admin
                     if (start < skip) start = skip;
-                    if (start > utcNow && (best == null || start < best.End)) best = new Block { Name = t.Name, Apps = t.Apps, End = start, Scheduled = true };
+                    if (start <= utcNow || best.Count > 0 && start > best[0].End) continue;
+                    if (best.Count > 0 && start < best[0].End) best.Clear();
+                    best.Add(new Block { Name = t.Name, Apps = t.Apps, End = start, Scheduled = true });
                 }
             return best;
         }

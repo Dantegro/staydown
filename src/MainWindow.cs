@@ -35,12 +35,20 @@ namespace StayDown
         // What the - and + buttons step through, in minutes. Anything in between can be typed.
         static readonly int[] Lengths = new[] { 1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 45, 60, 90, 120, 150, 180, 210, 240 }
             .Concat(new[] { 5, 6, 7, 8, 10, 12, 18, 24, 48, 72, 96, 120, 144, 168 }.Select(h => h * 60)).ToArray();
+        // What the - and + buttons for break time step through
+        static readonly int[] Breaks = { 0, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240 };
+        int breakMinutes;                             // for the next timer. Back to none after each one, so it's always a choice.
+        string extending;                             // key of the timer being extended
+        readonly Dictionary<string, DateTime> onBreak = new Dictionary<string, DateTime>();      // blocks on a break, and when the slice paid for runs out
+        readonly Dictionary<string, int> used = new Dictionary<string, int>();                   // slices of break time used
+        TextBlock breakLeft;
         bool confirming, quitting, waiting, unlocked;
         bool finished, endedByAdmin;                  // how the last block ended
         TextBlock countdown, speech;
         Buddy buddy;
         ScrollViewer scroller;
         View drawn;                                   // the view Render last drew
+        DateTime readAgain;
         DateTime quietUntil, lineUntil, lastCaught;   // pacing for what the buddy does and says
         int line;
         readonly Dictionary<string, int> tries = new Dictionary<string, int>();      // how often each app has come back this block
@@ -51,13 +59,16 @@ namespace StayDown
 
         List<KeyValuePair<string, Exe>> installed;      // looked up once per edit, because it's slow
         Preset draft; bool draftIsNew, deleting;      // preset being edited, and whether we're asking to delete it
+        string typing = "";                           // an app name typed in the editor but not added yet
         Schedule draftTimes; Slot picked;             // schedule being edited, and the time open in it
+        string opened, warnedAbout;                   // the draft as it was opened, and as it was when we warned about losing it
+        DateTime lookAhead, announced;                // when to check for a scheduled start again, and the last one announced
         Action drawWeek;                              // redraws the blocks on the timetable
 
         public MainWindow()
         {
             Title = Store.App;
-            Width = 420; Height = 680;
+            Width = 420; Height = Math.Min(680, SystemParameters.WorkArea.Height);      // small or zoomed-in screens have less
             ResizeMode = ResizeMode.CanMinimize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             FontFamily = new FontFamily("Segoe UI, Open Sans"); FontSize = 14;
@@ -69,7 +80,9 @@ namespace StayDown
             presets = Store.LoadPresets(out FirstRun, out notice);
             sessions = Store.LoadSessions();
             schedule = Store.LoadSchedule();
-            if (presets.Count > 0) selectedId = presets[0].Id;
+            selectedId = (presets.FirstOrDefault(p => p.Id == Store.LastId) ?? presets.FirstOrDefault() ?? new Preset()).Id;
+            if (Store.LastMinutes > 0) minutes = Store.LastMinutes;
+            if (Store.ScheduleUnread) notice = notice == null ? Unreadable : notice + "\n" + Unreadable;
 
             SourceInitialized += delegate { PaintTitle(); };
             IsVisibleChanged += delegate { if (IsVisible) PickQuestion(); Render(); };
@@ -130,8 +143,34 @@ namespace StayDown
             Application.Current.Shutdown();
         }
 
+        // Whether a wait of this many seconds is over. One with longer than that left means the clock was put back.
+        static bool IsDue(DateTime when, int seconds) { double left = (when - DateTime.UtcNow).TotalSeconds; return left <= 0 || left > seconds; }
+
+        // A file another program was holding at startup would otherwise leave its block off until the next restart
+        void ReadAgain()
+        {
+            if (!Store.Unread || waiting || !IsDue(readAgain, 30)) return;
+            readAgain = DateTime.UtcNow.AddSeconds(30);
+            sessions = Rules.Merge(Store.LoadSessions().Concat(sessions));      // keeps any that couldn't be saved
+            bool was = Store.ScheduleUnread;
+            Schedule read = Store.LoadSchedule();
+            if (!was || Store.ScheduleUnread) return;
+            schedule = read;
+            if (notice != null) notice = notice.Replace(Unreadable, "").Trim();
+            if (view == View.Home) Render();
+            else if (view == View.Times || view == View.Zones)
+            {
+                OpenTimes();      // the draft was made without the real schedule, so saving it would wipe that
+                notice = "Your schedule can be read again, so this page now shows the saved one."; Render();
+            }
+        }
+
+        const string Unreadable = "Your schedule couldn\u2019t be read, so it isn\u2019t running. If this stays, set it up again.";
+
         void Tick()
         {
+            ReadAgain();
+            List<Block> before = active;
             active = Rules.Active(sessions, schedule, DateTime.UtcNow);
             string key = string.Join("|", active.Select(b => b.Name + b.Scheduled + b.End.Ticks));
             if (key != activeKey)
@@ -139,12 +178,13 @@ namespace StayDown
                 bool was = activeKey != "", now = key != "";
                 activeKey = key;
                 foreach (Block b in active.Where(b => b.Scheduled)) Targets.Refresh(b.Files);
+                List<Block> due = active.Where(b => b.Scheduled && !before.Any(o => o.Scheduled && o.Name == b.Name && o.End == b.End)).ToList();
+                if (due.Count > 0) Toast(Titles(due) + (due.Count == 1 ? " has started" : " have started"), "Keeping " + Names(due.SelectMany(b => b.Apps)) + Down(due.All(b => b.Mute))
+                    + (due.All(b => b.End == due[0].End) ? " until " + Clock(due[0].End) : "") + ".");
                 if (was != now)
                 {
                     Win.GuardProcess();      // again, for threads that weren't there at startup
                     if (view == View.Presets && !now) view = View.Home;
-                    Block due = active.FirstOrDefault(b => b.Scheduled);
-                    if (due != null) Toast(due.Name + " has started", "Keeping " + Names(due.Apps) + Down(due.Mute) + " until " + Clock(due.End) + ".");
                     finished = was && !now && !endedByAdmin;
                     PickQuestion();
                     if (finished) Toast("That\u2019s time", Dice.Next(3) == 0 ? "They\u2019re free. So are you." : "Everything can come back up.");
@@ -152,14 +192,18 @@ namespace StayDown
                 }
                 endedByAdmin = false;
                 UpdateTip();
-                if (view == View.Home || view == View.Presets) { confirming = quitting = false; Render(); } else Theme();
+                if (view == View.Home || view == View.Presets) { confirming = quitting = false; extending = null; Render(); } else Theme();
             }
-            Sound.KeepMuted(new Targets(active.Where(b => b.Mute).ToArray()));      // also when nothing is running, to bring the sound back
-            Targets targets = new Targets(active.ToArray());
+            Announce();
+            CountBreaks();
+            Block[] held = active.Where(b => !onBreak.ContainsKey(b.Key)).ToArray();
+            Sound.KeepMuted(new Targets(held.Where(b => b.Mute).ToArray()));      // also when nothing is running, to bring the sound back
+            Targets targets = new Targets(held);
             Win.RestoreDialogs(targets);      // also when nothing is running, like the sound
             if (active.Count == 0) return;
             string caught = Win.MinimizeAll(targets);
             if (countdown != null) countdown.Text = Remaining();
+            if (breakLeft != null) breakLeft.Text = BreakText();
             DateTime t = DateTime.UtcNow;
             bool stomp = caught != null && t > quietUntil;      // some apps fight back, so don't stomp on every tick
             string app = null; int times = 0;
@@ -180,8 +224,174 @@ namespace StayDown
             else if (t > lineUntil)
             {
                 double calm = (t - lastCaught).TotalMinutes;
-                speech.Text = calm >= 5 && calm % 5 < 0.25 ? "Quiet. I like quiet." : Watching;
+                speech.Text = held.Length == 0 ? OnBreak : calm >= 5 && calm % 5 < 0.25 ? "Quiet. I like quiet." : Watching;
             }
+        }
+
+        // A few minutes' notice of a scheduled block, so it doesn't cut someone off in the middle of something
+        void Announce()
+        {
+            DateTime now = DateTime.UtcNow;
+            if (!IsDue(lookAhead, 15)) return;
+            lookAhead = now.AddSeconds(15);
+            List<Block> next = Rules.NextAll(schedule, now);
+            if (next.Count == 0 || next[0].End == announced || next[0].End > now.AddMinutes(5)) return;
+            DateTime start = next[0].End;
+            // Apps that stay down until then need no notice
+            List<string> down = active.Where(b => b.End >= start && !onBreak.ContainsKey(b.Key)).SelectMany(b => b.Apps).ToList();
+            List<string> fresh = next.SelectMany(b => b.Apps).Where(a => !down.Contains(a, StringComparer.OrdinalIgnoreCase)).ToList();
+            if (fresh.Count == 0) return;
+            announced = start;
+            Toast(Titles(next) + (next.Count == 1 ? " starts at " : " start at ") + Clock(start), "Time to finish up in " + Names(fresh) + ".");
+        }
+
+        // ---- breaks
+
+        const string OnBreak = "Go on, then. I\u2019m counting.";
+
+        // Slices of break time a block has left, not counting the one in use. None if what's been used can't be checked.
+        int SlicesLeft(Block b)
+        {
+            if (b.Break <= 0) return 0;
+            int n;
+            if (!used.TryGetValue(b.Key, out n))
+            {
+                try { used[b.Key] = n = Store.SlicesUsed(b.Key); }
+                catch (Exception e) { Store.Log(e); return 0; }
+            }
+            return Math.Max(0, (int)Math.Min(b.Break * 60L / Store.SliceSeconds - n, int.MaxValue));
+        }
+
+        static string MinSec(double seconds)
+        {
+            TimeSpan t = TimeSpan.FromSeconds(Math.Ceiling(Math.Max(0, seconds)));
+            return (int)t.TotalMinutes + ":" + t.Seconds.ToString("00");
+        }
+
+        // Pays for the next slice before it's used. False if there's none left or it can't be recorded.
+        bool PaySlice(Block b)
+        {
+            if (SlicesLeft(b) == 0) return false;
+            try { Store.UseSlice(b.Key); } catch (Exception e) { Store.Log(e); return false; }
+            used[b.Key]++;
+            onBreak[b.Key] = DateTime.UtcNow.AddSeconds(Store.SliceSeconds);
+            return true;
+        }
+
+        void CountBreaks()
+        {
+            foreach (string key in onBreak.Keys.ToList())
+            {
+                Block b = active.FirstOrDefault(x => x.Key == key);
+                if (b == null) { onBreak.Remove(key); continue; }      // the block itself is over
+                if (Stuck(b).Count == b.Apps.Count)      // a block that started since, or one whose own break ran out
+                {
+                    onBreak.Remove(key);
+                    Toast("Break\u2019s over", "Another block is keeping the same apps down, so the rest of the break from " + b.Name + " is saved.");
+                    if (view == View.Home) Render();
+                    continue;
+                }
+                double left = (onBreak[key] - DateTime.UtcNow).TotalSeconds;
+                if (left > 0 && left <= Store.SliceSeconds || PaySlice(b)) continue;      // longer than a slice means the clock was put back
+                onBreak.Remove(key);
+                Toast("Break\u2019s over", Names(b.Apps) + (Rules.AppNames(b.Apps).Count() == 1 ? " is" : " are") + " going back down.");
+                if (view == View.Home) Render();
+            }
+        }
+
+        // Other blocks, not on a break, that hold some of the same apps
+        List<Block> Sharing(Block b)
+        {
+            return active.Where(o => o.Key != b.Key && !onBreak.ContainsKey(o.Key) && o.Apps.Intersect(b.Apps, StringComparer.OrdinalIgnoreCase).Any()).ToList();
+        }
+
+        // The apps those would keep down during a break from this block
+        List<string> Stuck(Block b)
+        {
+            List<string> others = Sharing(b).SelectMany(o => o.Apps).ToList();
+            return b.Apps.Where(a => others.Contains(a, StringComparer.OrdinalIgnoreCase)).ToList();
+        }
+
+        void TakeBreak(Block b)
+        {
+            notice = null;
+            // If other blocks hold all the same apps, a break only helps if it's from all of them
+            List<string> stuck = Stuck(b);
+            List<Block> together = new List<Block> { b };
+            if (stuck.Count == b.Apps.Count) together.AddRange(Sharing(b));
+            if (together.Skip(1).Any(o => SlicesLeft(o) == 0)) notice = "Another block is keeping the same apps down, so a break from this one wouldn\u2019t change anything.";
+            else if (!together.All(PaySlice))
+            {
+                foreach (Block o in together) onBreak.Remove(o.Key);
+                notice = "The break couldn\u2019t be started.";
+            }
+            else if (together.Count > 1) notice = "This also uses break time from " + List(together.Skip(1).Select(o => o.Name)) + ", which " + (together.Count == 2 ? "keeps" : "keep") + " the same apps down.";
+            else if (stuck.Count > 0) notice = "Another block still keeps " + Names(stuck) + " down.";
+            lineUntil = DateTime.MinValue;
+            Tick(); Render();
+        }
+
+        void EndBreak(Block b) { onBreak.Remove(b.Key); notice = null; Tick(); Render(); }
+
+        string BreakText()
+        {
+            return string.Join("\n", active.Where(b => onBreak.ContainsKey(b.Key)).Select(b => "On a break from " + b.Name + ", "
+                + MinSec(SlicesLeft(b) * Store.SliceSeconds + (onBreak[b.Key] - DateTime.UtcNow).TotalSeconds) + " left"));
+        }
+
+        // A label with the break time and buttons to change it. "limit" is the block's length in minutes.
+        FrameworkElement BreakRow(Func<int> get, Action<int> set, Func<int> limit, string brush, out Action show)
+        {
+            TextBlock label = Text("Break time", 14, "Ink"), value = Text("", 14, "Ink"); label.FontWeight = value.FontWeight = FontWeights.SemiBold;
+            label.VerticalAlignment = value.VerticalAlignment = VerticalAlignment.Center; value.TextAlignment = TextAlignment.Center; value.Width = 92;
+            Button less = null, more = null;
+            Action draw = delegate
+            {
+                value.Text = get() == 0 ? "None" : Hours(get());
+                less.IsEnabled = !waiting && get() > 0; more.IsEnabled = !waiting && Breaks.Any(m => m > get() && m < limit());
+            };
+            less = Btn("\u2212", "Soft", delegate { set(Breaks.Where(m => m < get()).DefaultIfEmpty(0).Last()); draw(); });
+            more = Btn("+", "Soft", delegate { set(Breaks.Where(m => m > get()).DefaultIfEmpty(get()).First()); draw(); });
+            AutomationProperties.SetName(less, "Less break time"); AutomationProperties.SetName(more, "More break time");
+            foreach (Button b in new[] { less, more }) { b.Width = 36; b.Padding = new Thickness(0, 5, 0, 6); b.SetResourceReference(BackgroundProperty, brush); }
+            DockPanel row = new DockPanel { LastChildFill = false, ToolTip = "How long you can use these apps in total while the block runs" };
+            row.Children.Add(label);
+            foreach (FrameworkElement e in new FrameworkElement[] { more, value, less }) row.Children.Add(Dock(e, System.Windows.Controls.Dock.Right));
+            draw(); show = draw;
+            return row;
+        }
+
+        // ---- extending a timer
+
+        UIElement ExtendPanel(Block b)
+        {
+            List<UIElement> choices = new[] { 5, 15, 30, 60, 120, 240 }.Select(m =>
+            {
+                Button add = Btn("+ " + Hours(m), "Soft", delegate { Extend(b, m); });
+                DateTime end = b.End.AddMinutes(m);
+                add.ToolTip = "Until " + Clock(end);
+                add.IsEnabled = !waiting && end <= DateTime.UtcNow.AddMinutes(Rules.MaxMinutes);
+                return (UIElement)add;
+            }).ToList();
+            Button cancel = Btn("Cancel", "Link", Back); cancel.HorizontalAlignment = HorizontalAlignment.Center;
+            StackPanel p = Stack(At(Text("Add how long to " + b.Name + "? It ends at " + Clock(b.End) + " now, and only an admin can take time off again.", 14, "Ink"), 0, 0, 0, 12));
+            for (int i = 0; i < choices.Count; i += 2) p.Children.Add(At((FrameworkElement)Pair(choices[i], choices[i + 1]), 0, 0, 0, 8));
+            p.Children.Add(cancel);
+            return p;
+        }
+
+        // Saved as another file with the same id, since this account can't change the first one
+        void Extend(Block b, int more)
+        {
+            Session now = sessions.FirstOrDefault(s => "timer " + s.Id == b.Key);
+            extending = null; notice = null;
+            if (now == null || now.EndTicks <= DateTime.UtcNow.Ticks) { Tick(); Render(); return; }
+            Session s2 = new Session { Id = now.Id, PresetId = now.PresetId, Name = now.Name, Apps = now.Apps.ToList(), Files = Copy(now.Files), Mute = now.Mute, Break = now.Break,
+                EndTicks = new DateTime(now.EndTicks, DateTimeKind.Utc).AddMinutes(more).Ticks };
+            try { Store.AddSession(s2); }
+            catch (Exception e) { Store.Log(e); notice = "The extra time is running, but it couldn\u2019t be saved, so it won\u2019t survive a restart."; }
+            sessions = Rules.Merge(sessions.Concat(new[] { s2 }));
+            Tick(); Render();
         }
 
         const string Watching = "I\u2019ll keep them down.";
@@ -190,10 +400,14 @@ namespace StayDown
 
         static string Down(bool mute) { return mute ? " down and muted" : " down"; }
 
-        static string Names(List<string> processes)
+        static string Names(IEnumerable<string> processes) { return List(Rules.AppNames(processes)); }
+
+        static string Titles(IEnumerable<Block> blocks) { return List(blocks.Select(b => b.Name).Distinct()); }
+
+        static string List(IEnumerable<string> names)
         {
-            List<string> apps = Rules.AppNames(processes).ToList();
-            return apps.Count < 2 ? string.Join("", apps) : string.Join(", ", apps.Take(apps.Count - 1)) + " and " + apps.Last();
+            List<string> all = names.ToList();
+            return all.Count < 2 ? string.Join("", all) : string.Join(", ", all.Take(all.Count - 1)) + " and " + all.Last();
         }
 
         string Remaining()
@@ -206,16 +420,24 @@ namespace StayDown
 
         // ---- navigation
 
-        void Go(View v) { view = v; confirming = quitting = deleting = false; Render(); }
+        void Go(View v) { view = v; confirming = quitting = deleting = false; extending = null; Render(); }
 
         void Back()
         {
             notice = null;
-            if (confirming || quitting || deleting) { confirming = quitting = deleting = false; Render(); }
+            if (extending != null) { extending = null; Render(); }
+            else if (confirming || quitting || deleting) { confirming = quitting = deleting = false; Render(); }
             else if (view == View.Zones) Go(View.Times);
             else if (view == View.Home) Hide();
+            else if (Draft() != opened && Draft() != warnedAbout)
+            {
+                warnedAbout = Draft(); notice = "Your changes aren\u2019t saved. Cancel again to drop them."; Render();
+            }
             else Go(view == View.Edit && active.Count > 0 ? View.Presets : View.Home);
         }
+
+        // What's being edited, as text, to tell whether anything has changed. Null on pages with nothing to lose.
+        string Draft() { return view == View.Edit ? typing.Trim() + Store.ToJson(draft) : view == View.Times ? Store.ToJson(draftTimes) : opened; }
 
         void Theme() { Look.Theme(active.Count > 0); PaintTitle(); }
 
@@ -230,7 +452,7 @@ namespace StayDown
         {
             Theme();
             if (buddy != null) buddy.Stop();
-            countdown = speech = null; buddy = null;
+            countdown = speech = breakLeft = null; buddy = null;
             // Nothing to draw while hidden, and dropping the page stops its animations
             if (!IsVisible || WindowState == WindowState.Minimized) { Content = null; return; }
 
@@ -404,7 +626,7 @@ namespace StayDown
             }
             else if (confirming && chosen != null)
             {
-                p.Children.Add(At(Text("Keep " + Names(chosen.Apps) + Down(chosen.Mute) + " until " + Clock(DateTime.UtcNow.AddMinutes(minutes)) + "? Only an admin can end it early.", 14, "Ink"), 0, 0, 0, 14));
+                p.Children.Add(At(Text("Keep " + Names(chosen.Apps) + Down(chosen.Mute) + " until " + Clock(DateTime.UtcNow.AddMinutes(minutes)) + (breakMinutes > 0 ? ", with " + Hours(breakMinutes) + " of breaks" : "") + "? Only an admin can end it early.", 14, "Ink"), 0, 0, 0, 14));
                 Button yes = Btn("Keep them down", "Go", Start);
                 p.Children.Add(Pair(Btn("Not yet", "Soft", Back), yes));
                 yes.Loaded += delegate { yes.Focus(); };
@@ -416,15 +638,18 @@ namespace StayDown
                 AutomationProperties.SetName(len, "Timer length");
                 TextBlock hint = Text("", 12.5, "Muted"); hint.HorizontalAlignment = HorizontalAlignment.Center;
                 // A length that makes no sense goes back to the last good one
-                Action read = delegate { minutes = Rules.ParseLength(len.Text) ?? minutes; len.Text = Hours(minutes); };
-                Button less = Btn("\u2212", "Soft", delegate { read(); minutes = Lengths.Where(m => m < minutes).DefaultIfEmpty(minutes).Last(); len.Text = Hours(minutes); });
-                Button more = Btn("+", "Soft", delegate { read(); minutes = Lengths.Where(m => m > minutes).DefaultIfEmpty(minutes).First(); len.Text = Hours(minutes); });
+                Action showBreak = null;
+                Action fitBreak = delegate { if (breakMinutes >= minutes) breakMinutes = Breaks.Last(m => m < minutes); showBreak(); };
+                Action read = delegate { minutes = Rules.ParseLength(len.Text) ?? minutes; len.Text = Hours(minutes); fitBreak(); };
+                Button less = Btn("\u2212", "Soft", delegate { read(); minutes = Lengths.Where(m => m < minutes).DefaultIfEmpty(minutes).Last(); len.Text = Hours(minutes); fitBreak(); });
+                Button more = Btn("+", "Soft", delegate { read(); minutes = Lengths.Where(m => m > minutes).DefaultIfEmpty(minutes).First(); len.Text = Hours(minutes); fitBreak(); });
                 AutomationProperties.SetName(less, "Shorter"); AutomationProperties.SetName(more, "Longer");
                 less.Width = more.Width = 46; less.FontSize = more.FontSize = 17; less.Padding = more.Padding = new Thickness(0, 8, 0, 9);
                 DockPanel row = new DockPanel();
                 row.Children.Add(Dock(less, System.Windows.Controls.Dock.Left)); row.Children.Add(Dock(more, System.Windows.Controls.Dock.Right)); row.Children.Add(At(len, 8, 0, 8, 0));
                 p.Children.Add(At(row, 0, 0, 0, 6));
-                p.Children.Add(At(hint, 0, 0, 0, 12));
+                p.Children.Add(At(hint, 0, 0, 0, 10));
+                p.Children.Add(At(BreakRow(() => breakMinutes, m => breakMinutes = m, () => Rules.ParseLength(len.Text) ?? minutes, "Fill", out showBreak), 0, 0, 0, 12));
                 Button go = Btn(chosen == null ? "Start" : "Start " + chosen.Name, "Go", delegate { read(); notice = null; confirming = true; Render(); });
                 Action check = delegate
                 {
@@ -435,6 +660,7 @@ namespace StayDown
                     AutomationProperties.SetHelpText(len, hint.Text);
                     go.IsEnabled = typed != null && chosen != null;
                     less.IsEnabled = !waiting && (typed ?? minutes) > Lengths.First(); more.IsEnabled = !waiting && (typed ?? minutes) < Lengths.Last();
+                    showBreak();
                 };
                 check();
                 len.TextChanged += delegate { check(); };
@@ -453,8 +679,10 @@ namespace StayDown
             }
             if (running)
             {
-                Button back = Btn("Back to the timer", "Link", Back); back.HorizontalAlignment = HorizontalAlignment.Center;
-                p.Children.Add(At(back, 0, 8, 0, 0));
+                DockPanel links = new DockPanel { LastChildFill = false };
+                links.Children.Add(Btn("Back to the timer", "Link", Back));
+                links.Children.Add(Dock(Btn("Schedule", "Link", OpenTimes), System.Windows.Controls.Dock.Right));
+                p.Children.Add(At(links, -8, 8, -8, 0));
                 return p;
             }
             DockPanel foot = new DockPanel { LastChildFill = false };
@@ -483,8 +711,10 @@ namespace StayDown
         {
             Preset p = presets.FirstOrDefault(x => x.Id == selectedId);
             if (p == null) return;
-            Session s = new Session { PresetId = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute, EndTicks = DateTime.UtcNow.AddMinutes(minutes).Ticks };
-            notice = null;
+            Session s = new Session { Id = Guid.NewGuid().ToString("N"), Break = breakMinutes, PresetId = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute, EndTicks = DateTime.UtcNow.AddMinutes(minutes).Ticks };
+            notice = null; breakMinutes = 0;
+            Store.LastId = p.Id; Store.LastMinutes = minutes;
+            try { Store.SavePresets(presets); } catch (Exception e) { Store.Log(e); }      // only a convenience, so the block starts anyway
             Targets.Refresh(p.Files);
             try { unlocked = !Store.AddSession(s) && !Store.Dev; }
             catch (Exception e) { Store.Log(e); unlocked = false; notice = "This block is running, but it couldn\u2019t be saved, so it won\u2019t survive a restart."; }
@@ -501,11 +731,31 @@ namespace StayDown
             countdown = Text(Remaining(), 62, "Ink", true);
             Block[] order = active.OrderByDescending(b => b.End).ToArray();
             StackPanel lines = Stack(countdown);
-            foreach (Block b in order) lines.Children.Add(Text(b.Name + " until " + Clock(b.End) + (b.Scheduled ? ", from your schedule" : ""), 15, "Ink"));
+            foreach (Block one in order.Take(4))
+            {
+                Block b = one;
+                lines.Children.Add(Text(b.Name + " until " + Clock(b.End) + (b.Scheduled ? ", from your schedule" : ""), 15, "Ink"));
+                StackPanel links = new StackPanel { Orientation = Orientation.Horizontal };
+                Action<string, string, Action> link = delegate(string text, string name, Action click)
+                {
+                    Button l = Btn(text, "Link", click); AutomationProperties.SetName(l, name + " " + b.Name); links.Children.Add(l);
+                };
+                if (onBreak.ContainsKey(b.Key)) link("End the break", "End the break from", delegate { EndBreak(b); });
+                else if (SlicesLeft(b) > 0) link("Take a break (" + MinSec(SlicesLeft(b) * Store.SliceSeconds) + " left)", "Take a break from", delegate { TakeBreak(b); });
+                if (!b.Scheduled) link("Extend", "Extend", delegate { notice = null; extending = b.Key; Render(); });
+                if (links.Children.Count > 0) lines.Children.Add(At(links, -8, 0, 0, 4));
+            }
+            if (onBreak.Count > 0)
+            {
+                breakLeft = At(Text(BreakText(), 15, "Warn"), 0, 2, 0, 0); breakLeft.FontWeight = FontWeights.SemiBold;
+                lines.Children.Add(breakLeft);
+            }
 
             // Apps lie on the shelf next to the buddy
             WrapPanel tiles = new WrapPanel { VerticalAlignment = VerticalAlignment.Bottom, MaxWidth = 190, HorizontalAlignment = HorizontalAlignment.Left };
-            foreach (string a in Rules.AppNames(order.SelectMany(b => b.Apps)))
+            List<string> apps = Rules.AppNames(order.SelectMany(b => b.Apps)).ToList();
+            if (apps.Count > 8) apps = apps.Take(7).Concat(new[] { "and " + (apps.Count - 7) + " more" }).ToList();      // what fits below the speech bubble
+            foreach (string a in apps)
             {
                 TextBlock t = Text(a, 12.5, "Ink"); t.TextWrapping = TextWrapping.NoWrap;
                 Border tile = new Border { Child = t, CornerRadius = new CornerRadius(7, 7, 0, 0), Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 5, 5, 0) };
@@ -514,13 +764,14 @@ namespace StayDown
             }
             At(tiles, 24, 0, 0, 10);
 
-            Button end = Btn(waiting ? "Waiting for admin sign-in" : "End now with admin", "Soft", EndNow);
+            Button end = Btn(waiting ? "Waiting for admin sign-in" : active.Count > 1 ? "End all with admin" : "End now with admin", "Soft", EndNow);
             Button more = Btn("Start another preset", "Link", delegate { notice = null; Go(View.Presets); });
             more.HorizontalAlignment = HorizontalAlignment.Center;
             string own = notice;
             if (unlocked) notice = "Windows isn\u2019t protecting this session\u2019s file, so it could be edited without admin. Run the installer again to fix it.";
             TextBlock warning = Notice(); notice = own;
-            page.Children.Add(Dock(At(Stack(warning, end, At(more, 0, 8, 0, 0)), 24, 18, 24, 16), System.Windows.Controls.Dock.Bottom));
+            Block longer = active.FirstOrDefault(b => b.Key == extending);
+            page.Children.Add(Dock(At(longer != null ? Stack(warning, ExtendPanel(longer)) : Stack(warning, end, At(more, 0, 8, 0, 0)), 24, 18, 24, 16), System.Windows.Controls.Dock.Bottom));
             page.Children.Add(Dock(At(lines, 24, 18, 24, 0), System.Windows.Controls.Dock.Top));
             Grid scene = (Grid)SceneTop(tiles, true, double.NaN);
             scene.Children.Add(Bubble());
@@ -532,7 +783,7 @@ namespace StayDown
         // What the buddy is saying, just above its head
         FrameworkElement Bubble()
         {
-            speech = Text(Watching, 14, "Ink"); speech.FontWeight = FontWeights.SemiBold;
+            speech = Text(active.All(b => onBreak.ContainsKey(b.Key)) ? OnBreak : Watching, 14, "Ink"); speech.FontWeight = FontWeights.SemiBold;
             AutomationProperties.SetLiveSetting(speech, AutomationLiveSetting.Polite);
             Border box = new Border { Child = speech, CornerRadius = new CornerRadius(14, 14, 4, 14), Padding = new Thickness(14, 9, 14, 10), MaxWidth = 250,
                                       HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
@@ -554,10 +805,10 @@ namespace StayDown
         void AskAdmin(string args, Action after, string refused)
         {
             waiting = true; notice = null; Render();
-            Program.RunAsAdmin(args, Dispatcher, delegate(bool ok)
+            Program.RunAsAdmin(args, Dispatcher, delegate(bool signedIn, bool ok)
             {
                 waiting = false;
-                if (ok) after(); else notice = refused;
+                if (ok) after(); else notice = signedIn ? "That didn\u2019t work. Try again." : refused;
                 Tick(); Render();
             });
         }
@@ -569,7 +820,9 @@ namespace StayDown
             notice = null; draftIsNew = p == null; installed = null;
             draft = p == null ? new Preset { Id = Guid.NewGuid().ToString("N"), Name = "", Apps = new List<string>() }
                               : new Preset { Id = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute };
+            typing = "";
             Go(View.Edit);
+            opened = Draft(); warnedAbout = null;
         }
 
         // Null rather than empty, so a schedule saved without any still compares as unchanged
@@ -616,7 +869,8 @@ namespace StayDown
             quiet.Children.Add(Dock(At(mute, 10, 0, 0, 0), System.Windows.Controls.Dock.Right));
             quiet.Children.Add(Stack(muteTitle, Text("Their sound comes back when the block ends.", 13, "Muted")));
 
-            TextBox typed = new TextBox { IsEnabled = !waiting }; AutomationProperties.SetName(typed, "App name to add");
+            TextBox typed = new TextBox { Text = typing, IsEnabled = !waiting }; AutomationProperties.SetName(typed, "App name to add");
+            typed.TextChanged += delegate { typing = typed.Text; };
             Action addTyped = delegate { if (AddTyped(typed.Text)) Render(); };
             typed.KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Enter) { e.Handled = true; addTyped(); } };
             Button add = Btn("Add", "Soft", addTyped);
@@ -645,7 +899,8 @@ namespace StayDown
             {
                 List<Slot> lost = schedule.Slots.Where(t => t.PresetId == draft.Id).ToList();
                 string times = string.Join("\n", lost.Take(4).Select(t => string.Join(", ", t.Days) + ", " + t.Start + " to " + t.End)) + (lost.Count > 4 ? "\nand " + (lost.Count - 4) + " more" : "");
-                TextBlock ask = At(Text("Deleting this preset also removes " + (lost.Count == 1 ? "this time" : "these times") + " from your schedule"
+                TextBlock ask = At(Text(!schedule.On || lost.Count == 0 ? "Delete this preset? This can\u2019t be undone."
+                    : "Deleting this preset also removes " + (lost.Count == 1 ? "this time" : "these times") + " from your schedule"
                     + (lost.Count == schedule.Slots.Count ? " and turns it off" : "") + ":\n" + times, 14, "Ink"), 0, 0, 0, 14);
                 Button yes = Btn(waiting ? "Waiting for admin" : "Delete", "Go", DeletePreset);
                 return Page(body, Stack(ask, Pair(Btn("Keep it", "Soft", Back), yes)));
@@ -696,7 +951,7 @@ namespace StayDown
         {
             string app = Rules.CleanApp(raw);
             if (app == "") return false;
-            notice = null;
+            notice = null; typing = "";
             try { Rules.CheckApp(app); } catch (UserError e) { notice = e.Message; return true; }
             List<string> names = Rules.ProcessesFor(app);
             if (names.Any(n => Win.RunningPaths(n).Count > 0)) { AddApp(app); return true; }
@@ -755,6 +1010,8 @@ namespace StayDown
 
         void SavePreset()
         {
+            // A name left in the box was meant to be added. If there's something to say about it, stop so it can be read.
+            if (AddTyped(typing) && notice != null) { Render(); return; }
             draft.Name = draft.Name.Trim();
             try { Rules.CheckPreset(draft, presets); } catch (UserError e) { notice = e.Message; Render(); return; }
             List<Preset> next = presets.Select(p => p.Id == draft.Id ? draft : p).ToList();
@@ -762,7 +1019,7 @@ namespace StayDown
             CommitPresets(next, draft.Id, WithCurrentPresets(schedule, new List<Preset> { draft }));
         }
 
-        // Deleting a preset on a live schedule takes its times with it, so say which ones first.
+        // Deleting a preset takes its scheduled times with it, so say which ones first.
         // A timer would carry on without its preset, which looks as if the delete didn't work, so that has to end first.
         void AskDelete()
         {
@@ -770,7 +1027,6 @@ namespace StayDown
             {
                 notice = "This preset is running now. You can delete it once the block ends."; Render(); return;
             }
-            if (!schedule.On || schedule.Slots.All(t => t.PresetId != draft.Id)) { DeletePreset(); return; }
             notice = null; deleting = true; Render();
         }
 
@@ -807,7 +1063,7 @@ namespace StayDown
             foreach (Slot t in s.Slots)
             {
                 Preset p = list.FirstOrDefault(x => x.Id == t.PresetId);
-                n.Slots.Add(new Slot { PresetId = t.PresetId, Name = p == null ? t.Name : p.Name, Apps = (p == null ? t.Apps : p.Apps).ToList(), Files = Copy(p == null ? t.Files : p.Files), Mute = p == null ? t.Mute : p.Mute, Days = t.Days.ToList(), Start = t.Start, End = t.End });
+                n.Slots.Add(new Slot { PresetId = t.PresetId, Name = p == null ? t.Name : p.Name, Apps = (p == null ? t.Apps : p.Apps).ToList(), Files = Copy(p == null ? t.Files : p.Files), Mute = p == null ? t.Mute : p.Mute, Days = t.Days.ToList(), Start = t.Start, End = t.End, Break = t.Break });
             }
             return n;
         }
@@ -819,7 +1075,7 @@ namespace StayDown
 
         // ---- schedule
 
-        void OpenTimes() { notice = null; draftTimes = WithCurrentPresets(schedule, presets); picked = null; Go(View.Times); }
+        void OpenTimes() { notice = null; draftTimes = WithCurrentPresets(schedule, presets); picked = null; Go(View.Times); opened = Draft(); warnedAbout = null; }
 
         UIElement TimesPage()
         {
@@ -852,6 +1108,7 @@ namespace StayDown
             notice = null;
             picked = new Slot { PresetId = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute, Days = new List<string> { day }, Start = start, End = end };
             draftTimes.Slots.Add(picked);
+            if (draftTimes.Slots.Count == 1) draftTimes.On = true;      // easy to miss, and a saved schedule that's off does nothing
             Render();
         }
 
@@ -972,12 +1229,16 @@ namespace StayDown
             AutomationProperties.SetName(from, "Start time" + number); AutomationProperties.SetName(to, "End time" + number);
             TextBlock here = Text(HereTimes(t), 13, "Muted");
             from.TextChanged += delegate { t.Start = from.Text; here.Text = HereTimes(t); drawWeek(); }; to.TextChanged += delegate { t.End = to.Text; here.Text = HereTimes(t); drawWeek(); };
-            Button remove = Btn("Remove", "Link", delegate { draftTimes.Slots.Remove(t); notice = null; Render(); });
+            Button remove = Btn("Remove", "Link", delegate { draftTimes.Slots.Remove(t); if (draftTimes.Slots.Count == 0) draftTimes.On = false; notice = null; Render(); });
             AutomationProperties.SetName(remove, "Remove time" + number);
             TextBlock dash = At(Text("to", 14, "Muted"), 9, 0, 9, 0); dash.VerticalAlignment = VerticalAlignment.Center;
             DockPanel row = new DockPanel { LastChildFill = false };
             row.Children.Add(from); row.Children.Add(dash); row.Children.Add(to); row.Children.Add(Dock(remove, System.Windows.Controls.Dock.Right));
-            Border box = new Border { CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 12, 8, 12), Child = Stack(which, days, At(row, 0, 3, 0, 0), SameClock() ? null : At(here, 2, 7, 0, 0)) };
+            Action showBreak;
+            Func<int> length = delegate { try { return Rules.SlotMinutes(t); } catch (UserError) { return 24 * 60; } };      // still being typed
+            FrameworkElement pause = At(BreakRow(() => t.Break, m => t.Break = m, length, "Page", out showBreak), 2, 10, 4, 0);
+            from.TextChanged += delegate { showBreak(); }; to.TextChanged += delegate { showBreak(); };
+            Border box = new Border { CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 12, 8, 12), Child = Stack(which, days, At(row, 0, 3, 0, 0), pause, SameClock() ? null : At(here, 2, 7, 0, 0)) };
             box.SetResourceReference(Border.BackgroundProperty, "Fill");
             return box;
         }
@@ -1060,6 +1321,7 @@ namespace StayDown
                 picked = draftTimes.Slots.FirstOrDefault(t => !Rules.IsValid(t)) ?? picked;      // open the one that needs fixing
                 Render(); return;
             }
+            if (Store.ToJson(next) == Store.ToJson(schedule)) { notice = null; Go(View.Home); return; }      // nothing to sign in for
             SendSchedule(next, delegate { view = View.Home; }, "Not saved. Windows didn\u2019t get an admin sign-in.");
         }
     }

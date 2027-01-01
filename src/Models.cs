@@ -27,18 +27,22 @@ namespace StayDown
     public class PresetFile
     {
         [DataMember(Name = "presets")] public List<Preset> Presets;
+        [DataMember(Name = "lastId", EmitDefaultValue = false)] public string LastId;            // the preset and length of the last timer
+        [DataMember(Name = "lastMinutes", EmitDefaultValue = false)] public int LastMinutes;
     }
 
     // A session carries its own app list, so editing a preset cannot weaken a running block
     [DataContract]
     public class Session
     {
+        [DataMember(Name = "id", EmitDefaultValue = false)] public string Id;      // shared with the files that extend it
         [DataMember(Name = "presetId", EmitDefaultValue = false)] public string PresetId;      // missing from older sessions
         [DataMember(Name = "name")] public string Name;
         [DataMember(Name = "apps")] public List<string> Apps;
         [DataMember(Name = "files", EmitDefaultValue = false)] public List<AppFile> Files;
         [DataMember(Name = "mute", EmitDefaultValue = false)] public bool Mute;
         [DataMember(Name = "endTicks")] public long EndTicks;
+        [DataMember(Name = "break", EmitDefaultValue = false)] public int Break;      // total minutes of breaks allowed
     }
 
     [DataContract]
@@ -52,6 +56,7 @@ namespace StayDown
         [DataMember(Name = "days")] public List<string> Days;
         [DataMember(Name = "start")] public string Start;
         [DataMember(Name = "end")] public string End;
+        [DataMember(Name = "break", EmitDefaultValue = false)] public int Break;
     }
 
     [DataContract]
@@ -65,6 +70,8 @@ namespace StayDown
 
     public class Block
     {
+        public string Key;        // the same for as long as this block runs, even after a restart
+        public int Break;
         public string Name;
         public List<string> Apps;
         public List<AppFile> Files;

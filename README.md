@@ -24,6 +24,9 @@ It's written in C# and WPF, with no third-party libraries, and builds to a singl
 
 - Twice a second, it checks which windows are open and minimizes the blocked ones.
 - Apps are recognized by name, by the original name built into the exe, and by a fingerprint of the file, so renaming or moving one doesn't get it past a block.
+- A running timer can be extended, but not shortened.
+- Five minutes before a scheduled block, a notification tells you which apps to finish up in.
+- A block can allow some break time, set before it starts. Each half minute is recorded in that same folder before it's used, so quitting or restarting doesn't win any back.
 - A preset can mute its apps too. Their sound comes back when the block ends.
 - Blocks and schedules are saved where a standard account can add a block but can't edit or delete one.
 - The app itself runs without admin rights. When a change needs them, a separate elevated copy makes that one change.
