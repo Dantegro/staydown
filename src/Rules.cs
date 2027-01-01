@@ -8,11 +8,10 @@ namespace StayDown
     public static class Rules
     {
         public static readonly string[] Days = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
-        public const string London = "GMT Standard Time";      // what schedules used before they had a time zone
 
         public static TimeZoneInfo Zone(string id)
         {
-            try { return TimeZoneInfo.FindSystemTimeZoneById(string.IsNullOrEmpty(id) ? London : id); }
+            try { return TimeZoneInfo.FindSystemTimeZoneById(id ?? ""); }
             catch (Exception e)
             {
                 if (e is TimeZoneNotFoundException || e is InvalidTimeZoneException) throw new UserError("Windows doesn\u2019t know that time zone. Pick another one.");
@@ -35,12 +34,58 @@ namespace StayDown
             return s;
         }
 
+        // What to call processes people wouldn't recognize or guess. One app can have several.
+        // Presets, schedules and blocks always keep the process names.
+        static readonly Dictionary<string, string> Friendly = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "steam", "Steam" }, { "steamwebhelper", "Steam" },      // the second one owns the main window
+            { "EpicGamesLauncher", "Epic Games" },
+            { "msedge", "Edge" }, { "chrome", "Chrome" }, { "firefox", "Firefox" }, { "brave", "Brave" },
+            { "ms-teams", "Teams" }, { "outlook", "Outlook" }, { "olk", "Outlook" },
+            { "winword", "Word" }, { "excel", "Excel" }, { "powerpnt", "PowerPoint" },
+            { "Code", "VS Code" }, { "devenv", "Visual Studio" },
+            { "mspaint", "Paint" }, { "vlc", "VLC" },
+            { "EADesktop", "EA app" }, { "upc", "Ubisoft Connect" }, { "GalaxyClient", "GOG Galaxy" },
+            { "RobloxPlayerBeta", "Roblox" }, { "VALORANT-Win64-Shipping", "Valorant" }, { "FortniteClient-Win64-Shipping", "Fortnite" },
+            { "LeagueClientUx", "League of Legends" }, { "League of Legends", "League of Legends" }      // the client, then the game
+        };
+
+        public static string AppName(string process)
+        {
+            string name;
+            return Friendly.TryGetValue(process, out name) ? name : process;
+        }
+
+        public static bool IsListed(string name)
+        {
+            return Friendly.Any(f => f.Key.Equals(name, StringComparison.OrdinalIgnoreCase) || f.Value.Equals(name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static IEnumerable<string> AppNames(IEnumerable<string> processes)
+        {
+            return processes.Select(AppName).Distinct(StringComparer.OrdinalIgnoreCase);
+        }
+
+        // Every process behind a name, so "Steam" gives steam and steamwebhelper.
+        // The name itself stays in, because it can be a real process too: classic Teams is Teams.exe.
+        public static List<string> ProcessesFor(string name)
+        {
+            List<string> found = Friendly.Where(f => f.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(f => f.Key).ToList();
+            if (!found.Contains(name, StringComparer.OrdinalIgnoreCase)) found.Add(name);
+            return found;
+        }
+
         public static void CheckApp(string app)
         {
             if (app.Equals("explorer", StringComparison.OrdinalIgnoreCase))
                 throw new UserError("explorer is the Windows desktop and taskbar, so it can\u2019t be minimized.");
             if (app.Equals("StayDown", StringComparison.OrdinalIgnoreCase))
                 throw new UserError("StayDown can\u2019t minimize itself.");
+        }
+
+        public static bool CanBlock(string app)
+        {
+            try { CheckApp(app); return true; } catch (UserError) { return false; }
         }
 
         public static void CheckPreset(Preset p, IEnumerable<Preset> all)
@@ -56,12 +101,19 @@ namespace StayDown
         {
             Zone(s.TimeZone);
             if (s.On && s.Slots.Count == 0) throw new UserError("Add a time before turning the schedule on.");
-            foreach (Slot t in s.Slots)
-            {
-                if (t.Apps == null || t.Apps.Count == 0 || string.IsNullOrEmpty(t.Name)) throw new UserError("Choose a preset for every time.");
-                if (t.Days == null || t.Days.Count == 0 || t.Days.Any(d => !Days.Contains(d))) throw new UserError("Pick at least one day for " + t.Name + ".");
-                if (ParseTime(t.Start) == ParseTime(t.End)) throw new UserError(t.Name + " starts and ends at the same time.");
-            }
+            foreach (Slot t in s.Slots) CheckSlot(t);
+        }
+
+        static void CheckSlot(Slot t)
+        {
+            if (t.Apps == null || t.Apps.Count == 0 || string.IsNullOrEmpty(t.Name)) throw new UserError("Choose a preset for every time.");
+            if (t.Days == null || t.Days.Count == 0 || t.Days.Any(d => !Days.Contains(d))) throw new UserError("Pick at least one day for " + t.Name + ".");
+            if (ParseTime(t.Start) == ParseTime(t.End)) throw new UserError(t.Name + " starts and ends at the same time.");
+        }
+
+        public static bool IsValid(Slot t)
+        {
+            try { CheckSlot(t); return true; } catch (UserError) { return false; }
         }
 
         public static List<Block> Active(IEnumerable<Session> sessions, Schedule sched, DateTime utcNow)
@@ -69,23 +121,33 @@ namespace StayDown
             List<Block> found = new List<Block>();
             foreach (Session s in sessions)
                 if (s.EndTicks > utcNow.Ticks)
-                    found.Add(new Block { Name = s.Name, Apps = s.Apps, End = new DateTime(s.EndTicks, DateTimeKind.Utc) });
+                    found.Add(new Block { Name = s.Name, Apps = s.Apps, Files = s.Files, Mute = s.Mute, End = new DateTime(s.EndTicks, DateTimeKind.Utc) });
             if (!sched.On || sched.SkipUntilTicks > utcNow.Ticks) return found;
 
-            DateTime local = TimeZoneInfo.ConvertTimeFromUtc(utcNow, Zone(sched.TimeZone));
+            TimeZoneInfo zone = Zone(sched.TimeZone);
+            DateTime today = TimeZoneInfo.ConvertTimeFromUtc(utcNow, zone).Date;
             foreach (Slot t in sched.Slots)
             {
                 TimeSpan a = ParseTime(t.Start), b = ParseTime(t.End);
                 if (b <= a) b = b.Add(TimeSpan.FromDays(1));      // runs past midnight
                 for (int back = 0; back <= 1; back++)
                 {
-                    DateTime day = local.Date.AddDays(-back);
+                    DateTime day = today.AddDays(-back);
                     if (!t.Days.Contains(day.DayOfWeek.ToString().Substring(0, 3))) continue;
-                    if (local >= day + a && local < day + b)
-                        found.Add(new Block { Name = t.Name, Apps = t.Apps, End = utcNow + (day + b - local), Scheduled = true });
+                    DateTime end = ToUtc(day + b, zone);
+                    if (utcNow >= ToUtc(day + a, zone) && utcNow < end)
+                        found.Add(new Block { Name = t.Name, Apps = t.Apps, Files = t.Files, Mute = t.Mute, End = end, Scheduled = true });
                 }
             }
             return found;
+        }
+
+        // Compare times in UTC, or a block that runs while the clocks change ends an hour out
+        static DateTime ToUtc(DateTime local, TimeZoneInfo zone)
+        {
+            local = DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
+            if (zone.IsInvalidTime(local)) local = local.AddHours(1);      // skipped when the clocks go forward
+            return TimeZoneInfo.ConvertTimeToUtc(local, zone);
         }
 
         // The next scheduled start after now, as a block whose End is the start time (UTC). Null if there is none.
@@ -93,12 +155,7 @@ namespace StayDown
         {
             if (!sched.On) return null;
             TimeZoneInfo zone = Zone(sched.TimeZone);
-            DateTime today = DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeFromUtc(utcNow, zone).Date, DateTimeKind.Unspecified);
-            Func<DateTime, DateTime> utc = delegate(DateTime local)
-            {
-                if (zone.IsInvalidTime(local)) local = local.AddHours(1);      // skipped when the clocks go forward
-                return TimeZoneInfo.ConvertTimeToUtc(local, zone);
-            };
+            DateTime today = TimeZoneInfo.ConvertTimeFromUtc(utcNow, zone).Date;
             DateTime skip = new DateTime(Math.Max(0, Math.Min(sched.SkipUntilTicks, DateTime.MaxValue.Ticks)), DateTimeKind.Utc);
             Block best = null;
             foreach (Slot t in sched.Slots)
@@ -108,8 +165,8 @@ namespace StayDown
                     if (!t.Days.Contains(day.DayOfWeek.ToString().Substring(0, 3))) continue;
                     TimeSpan a = ParseTime(t.Start), b = ParseTime(t.End);
                     if (b <= a) b = b.Add(TimeSpan.FromDays(1));
-                    DateTime start = utc(day + a);
-                    if (utc(day + b) <= skip) continue;      // ended early by an admin
+                    DateTime start = ToUtc(day + a, zone);
+                    if (ToUtc(day + b, zone) <= skip) continue;      // ended early by an admin
                     if (start < skip) start = skip;
                     if (start > utcNow && (best == null || start < best.End)) best = new Block { Name = t.Name, Apps = t.Apps, End = start, Scheduled = true };
                 }

@@ -20,27 +20,47 @@ namespace StayDown
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
         [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
         [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access, bool inherit, uint id);
         [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
         [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr p, uint flags, StringBuilder name, ref uint size);
         [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetKernelObjectSecurity(IntPtr h, int info, byte[] sd);
+        [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr p, int kind, IntPtr[] info, int size, IntPtr used);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int size);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
 
         static readonly uint self = (uint)Process.GetCurrentProcess().Id;
 
-        static string NameOf(uint pid) { return IOPath.GetFileNameWithoutExtension(PathOf(pid)); }
-
-        static string PathOf(uint pid)
+        public static string PathOf(uint pid)
         {
             IntPtr p = OpenProcess(0x1000, false, pid);
             if (p == IntPtr.Zero) return "";
             try
             {
-                StringBuilder sb = new StringBuilder(1024); uint n = 1024;
-                return QueryFullProcessImageName(p, 0, sb, ref n) ? sb.ToString() : "";
+                foreach (int size in new[] { 1024, 32768 })      // nearly always enough, then the longest Windows allows
+                {
+                    StringBuilder sb = new StringBuilder(size); uint n = (uint)size;
+                    if (QueryFullProcessImageName(p, 0, sb, ref n)) return sb.ToString();
+                }
+                return "";
+            }
+            finally { CloseHandle(p); }
+        }
+
+        // The process that started this one, or 0
+        public static uint ParentOf(uint pid)
+        {
+            IntPtr p = OpenProcess(0x1000, false, pid);
+            if (p == IntPtr.Zero) return 0;
+            try
+            {
+                IntPtr[] info = new IntPtr[6];      // PROCESS_BASIC_INFORMATION, where the last field is the parent
+                return NtQueryInformationProcess(p, 0, info, info.Length * IntPtr.Size, IntPtr.Zero) == 0 ? (uint)info[5].ToInt64() : 0;
             }
             finally { CloseHandle(p); }
         }
@@ -49,9 +69,9 @@ namespace StayDown
         public static bool OtherCopyRunning()
         {
             string mine = PathOf(self);
-            string installed = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "StayDown", "StayDown.exe");
+            string installed = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Store.App, Store.App + ".exe");
             int session = Process.GetCurrentProcess().SessionId;
-            foreach (Process p in Process.GetProcessesByName("StayDown"))
+            foreach (Process p in Process.GetProcessesByName(Store.App))
                 using (p)
                 {
                     if (p.Id == self || p.SessionId != session) continue;
@@ -63,24 +83,43 @@ namespace StayDown
 
         static bool IsMainWindow(IntPtr h)
         {
-            if (!IsWindowVisible(h) || GetWindowTextLength(h) == 0) return false;
+            if (!IsWindowVisible(h) || GetWindowTextLength(h) == 0 || IsHiddenStoreWindow(h)) return false;
             IntPtr owner = GetWindow(h, 4);     // dialogs hide together with the window that owns them
             return owner == IntPtr.Zero || !IsWindowVisible(owner);
         }
 
+        // A suspended Store app leaves windows behind that count as visible, but Windows doesn't draw them ("cloaked").
+        // Only for Store apps, because ordinary windows are cloaked too while they're on another virtual desktop.
+        static bool IsHiddenStoreWindow(IntPtr h)
+        {
+            int cloaked;
+            if (DwmGetWindowAttribute(h, 14, out cloaked, 4) != 0 || cloaked == 0) return false;
+            StringBuilder kind = new StringBuilder(256);
+            GetClassName(h, kind, kind.Capacity);
+            return kind.ToString() == "Windows.UI.Core.CoreWindow" || kind.ToString() == "ApplicationFrameWindow";
+        }
+
+        // Store apps are drawn inside a window that belongs to ApplicationFrameHost. Returns the app's own process, or 0.
+        static uint StoreApp(IntPtr h)
+        {
+            IntPtr inner = FindWindowEx(h, IntPtr.Zero, "Windows.UI.Core.CoreWindow", null);
+            uint pid = 0;
+            if (inner != IntPtr.Zero) GetWindowThreadProcessId(inner, out pid);
+            return pid;
+        }
+
         // Returns the name of an app it just put down, or null
-        public static string MinimizeAll(HashSet<string> names)
+        public static string MinimizeAll(Targets targets)
         {
             string caught = null;
-            Dictionary<uint, string> seen = new Dictionary<uint, string>();
             EnumWindows(delegate(IntPtr h, IntPtr l)
             {
-                if (!IsMainWindow(h) || IsIconic(h)) return true;
+                if (!IsMainWindow(h)) return true;
                 uint pid; GetWindowThreadProcessId(h, out pid);
                 if (pid == self) return true;
-                string name;
-                if (!seen.TryGetValue(pid, out name)) { name = NameOf(pid); seen[pid] = name; }
-                if (names.Contains(name)) { ShowWindowAsync(h, 6); caught = name; }
+                // Minimized ones are checked too, so their exe is known before anyone renames it
+                string name = targets.Match(pid) ?? targets.Match(StoreApp(h));
+                if (name != null && !IsIconic(h)) { ShowWindowAsync(h, 6); caught = name; }
                 return true;
             }, IntPtr.Zero);
             return caught;
@@ -93,29 +132,51 @@ namespace StayDown
             {
                 if (!IsMainWindow(h)) return true;
                 uint pid; GetWindowThreadProcessId(h, out pid);
-                string name = pid == self ? "" : NameOf(pid);
+                uint inner = StoreApp(h);
+                string name = pid == self ? "" : Exe.Of(inner == 0 ? pid : inner).Name;
                 if (name.Length > 0) found[name] = true;
                 return true;
             }, IntPtr.Zero);
-            foreach (string skip in new[] { "explorer", "TextInputHost" }) found.Remove(skip);
+            foreach (string skip in new[] { "explorer", "TextInputHost", "ApplicationFrameHost" }) found.Remove(skip);
             return found.Keys.ToList();
         }
 
-        // While a block runs, stop this account ending the process. Admin and Windows itself still can.
-        public static void GuardProcess(bool on)
+        // The exes now running under a process name
+        public static List<string> RunningPaths(string name)
         {
+            List<string> found = new List<string>();
+            foreach (Process p in Process.GetProcessesByName(name)) using (p) found.Add(PathOf((uint)p.Id));
+            return found.Where(f => f != "").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        // Stop this account ending or freezing the process. Admin and Windows itself still can.
+        // On from the start, because a copy frozen before a block would never notice it begin.
+        public static void GuardProcess()
+        {
+            if (Store.Dev) return;
             try
             {
-                string me = WindowsIdentity.GetCurrent().User.Value;
-                string sddl = "D:P(A;;0x1FFFFF;;;SY)(A;;0x1FFFFF;;;BA)" + (on
-                    ? "(A;;0x101000;;;" + me + ")(A;;0x20000;;;S-1-3-4)"
-                    : "(A;;0x1FFFFF;;;" + me + ")");
-                RawSecurityDescriptor sd = new RawSecurityDescriptor(sddl);
-                byte[] raw = new byte[sd.BinaryLength];
-                sd.GetBinaryForm(raw, 0);
-                if (!SetKernelObjectSecurity(GetCurrentProcess(), 4, raw)) throw new Win32Exception();
+                if (!SetKernelObjectSecurity(GetCurrentProcess(), 4, OnlyLook("0x101000"))) throw new Win32Exception();
+                byte[] look = OnlyLook("0x100800");
+                using (Process p = Process.GetCurrentProcess())
+                    foreach (ProcessThread t in p.Threads)
+                    {
+                        IntPtr h = OpenThread(0x40000, false, (uint)t.Id);
+                        if (h == IntPtr.Zero) continue;      // closed, or guarded already
+                        SetKernelObjectSecurity(h, 4, look);
+                        CloseHandle(h);
+                    }
             }
             catch (Exception e) { Store.Log(e); }
+        }
+
+        // Permissions that let this account wait for something and ask about it, but not change it
+        static byte[] OnlyLook(string rights)
+        {
+            RawSecurityDescriptor sd = new RawSecurityDescriptor("D:P(A;;0x1FFFFF;;;SY)(A;;0x1FFFFF;;;BA)(A;;" + rights + ";;;" + WindowsIdentity.GetCurrent().User.Value + ")(A;;0x20000;;;S-1-3-4)");
+            byte[] raw = new byte[sd.BinaryLength];
+            sd.GetBinaryForm(raw, 0);
+            return raw;
         }
 
         // Match the Windows 11 title bar to the app. Older versions ignore this.

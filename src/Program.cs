@@ -6,7 +6,6 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Security.Principal;
-using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Markup;
@@ -18,7 +17,7 @@ namespace StayDown
 {
     public static class Program
     {
-        const string ShowSignal = "Local\\StayDown.Show";
+        const string ShowSignal = "Local\\" + Store.App + ".Show";
         public static bool Exiting;
 
         [STAThread]
@@ -27,6 +26,12 @@ namespace StayDown
             try
             {
                 if (args.Length > 0 && args[0] == "--admin") return AdminTask(args);
+                if (args.Length > 1 && args[0] == "--guard") return Guard.Run(args[1]);
+                if (args.Contains("--unmute"))      // the uninstaller runs this once the app has stopped
+                {
+                    if (!Win.OtherCopyRunning()) Sound.KeepMuted(new Targets());
+                    return 0;
+                }
                 return RunApp(args.Contains("--background"));
             }
             catch (Exception e) { Store.Log(e); return 1; }
@@ -35,10 +40,10 @@ namespace StayDown
         // Runs as a separate, elevated copy: the only code that can end a session or change the schedule
         static int AdminTask(string[] args)
         {
-            if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) return 5;
+            if (!Store.Dev && !new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) return 5;
             if (args[1] == "end")
             {
-                foreach (string f in Directory.GetFiles(Store.Sessions)) File.Delete(f);
+                foreach (string f in Directory.GetFiles(Store.Sessions, "*.json")) File.Delete(f);
                 Schedule s = Store.LoadSchedule();
                 long skip = long.Parse(args[2], CultureInfo.InvariantCulture);
                 if (skip > DateTime.UtcNow.Ticks) { s.SkipUntilTicks = skip; Store.Write(Store.ScheduleFile, Store.ToJson(s)); }
@@ -46,7 +51,7 @@ namespace StayDown
             }
             if (args[1] == "schedule")
             {
-                string json = Encoding.UTF8.GetString(Convert.FromBase64String(args[2]));
+                string json = Store.Unpack(args[2]);
                 Rules.CheckSchedule(Store.FromJson<Schedule>(json));
                 Store.Write(Store.ScheduleFile, json);
                 return 0;
@@ -56,7 +61,12 @@ namespace StayDown
 
         static int RunApp(bool background)
         {
-            if (background && Store.HasQuit && Rules.Active(Store.LoadSessions(), Store.LoadSchedule(), DateTime.UtcNow).Count == 0) return 0;
+            if (Store.Dev) Directory.CreateDirectory(Store.Sessions);      // the installer does this for the real one
+            if (background && Store.HasQuit && Rules.Active(Store.LoadSessions(), Store.LoadSchedule(), DateTime.UtcNow).Count == 0)
+            {
+                Sound.KeepMuted(new Targets());      // an app that was closed when its block ended may be back
+                return 0;
+            }
             bool first;
             using (Mutex one = Lock(out first))
             {
@@ -68,7 +78,7 @@ namespace StayDown
 
         static Mutex Lock(out bool first)
         {
-            try { return new Mutex(true, "Local\\StayDown", out first); }
+            try { return new Mutex(true, "Local\\" + Store.App, out first); }
             catch (Exception e) { Store.Log(e); first = false; return null; }      // the name is taken by something else
         }
 
@@ -94,7 +104,9 @@ namespace StayDown
 
         static int RunFirst(bool background, EventWaitHandle show)
         {
+            Win.GuardProcess();
             Store.HasQuit = false;
+            Environment.SetEnvironmentVariable("__COMPAT_LAYER", null);      // the guard sets it, and the admin copy must not inherit it
             // Otherwise clock times stay on the old time zone after travelling
             SystemEvents.TimeChanged += delegate { TimeZoneInfo.ClearCachedData(); };
 
@@ -111,7 +123,7 @@ namespace StayDown
                 using (Stream ico = Assembly.GetExecutingAssembly().GetManifestResourceStream("app.ico"))
                     tray.Icon = new System.Drawing.Icon(ico, Forms.SystemInformation.SmallIconSize);
                 Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip { ShowImageMargin = false };
-                menu.Items.Add("Open StayDown", null, delegate { win.Reveal(); });
+                menu.Items.Add("Open " + Store.App, null, delegate { win.Reveal(); });
                 Forms.ToolStripItem quit = menu.Items.Add("", null, delegate { win.Quit(); });
                 menu.Opening += delegate { quit.Text = win.QuitText; quit.Enabled = win.CanQuit; };
                 quit.Text = "Quit";
@@ -135,7 +147,7 @@ namespace StayDown
                 bool ok = false;
                 try
                 {
-                    using (Process p = Process.Start(new ProcessStartInfo(exe, "--admin " + arguments) { UseShellExecute = true, Verb = "runas" }))
+                    using (Process p = Process.Start(new ProcessStartInfo(exe, "--admin " + arguments) { UseShellExecute = true, Verb = Store.Dev ? "" : "runas" }))
                     { p.WaitForExit(); ok = p.ExitCode == 0; }
                 }
                 catch (Win32Exception) { }                  // prompt was cancelled or refused

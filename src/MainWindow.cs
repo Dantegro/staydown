@@ -5,7 +5,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Text;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -14,7 +13,9 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace StayDown
 {
@@ -31,23 +32,28 @@ namespace StayDown
         string activeKey = "", notice, selectedId;
         View view = View.Home;
         int minutes = 120;
+        static readonly int[] Lengths = new[] { 5, 10, 15, 20 }.Concat(Enumerable.Range(1, 24).Select(n => n * 30)).ToArray();
         bool confirming, quitting, waiting, unlocked;
         bool finished, endedByAdmin;                  // how the last block ended
         TextBlock countdown, speech;
         Buddy buddy;
         ScrollViewer scroller;
         View drawn;                                   // the view Render last drew
-        DateTime quietUntil, lineUntil;               // pacing for what the buddy does and says
+        DateTime quietUntil, lineUntil, lastCaught;   // pacing for what the buddy does and says
         int line;
+        readonly Dictionary<string, int> tries = new Dictionary<string, int>();      // how often each app has come back this block
+        string question;                              // what the home screen asks
+        static readonly Random Dice = new Random();
         Action<string> setTip; Action<string, string> toast;
         string toastTitle, toastText;
 
         Preset draft; bool draftIsNew, deleting;      // preset being edited, and whether we're asking to delete it
-        Schedule draftTimes;                          // schedule being edited
+        Schedule draftTimes; Slot picked;             // schedule being edited, and the time open in it
+        Action drawWeek;                              // redraws the blocks on the timetable
 
         public MainWindow()
         {
-            Title = "StayDown";
+            Title = Store.App;
             Width = 420; Height = 680;
             ResizeMode = ResizeMode.CanMinimize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -63,7 +69,7 @@ namespace StayDown
             if (presets.Count > 0) selectedId = presets[0].Id;
 
             SourceInitialized += delegate { PaintTitle(); };
-            IsVisibleChanged += delegate { Render(); };
+            IsVisibleChanged += delegate { if (IsVisible) PickQuestion(); Render(); };
             StateChanged += delegate { Render(); };
             Closing += delegate(object s, CancelEventArgs e) { if (!Program.Exiting) { e.Cancel = true; Hide(); } };
             PreviewKeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape && !waiting) { e.Handled = true; Back(); } };
@@ -94,7 +100,7 @@ namespace StayDown
         {
             if (setTip == null) return;
             Block last = active.OrderByDescending(b => b.End).FirstOrDefault();
-            string s = last == null ? "StayDown: nothing running" : last.Name + " until " + Clock(last.End);
+            string s = last == null ? Store.App + ": nothing running" : last.Name + " until " + Clock(last.End);
             setTip(s.Length > 63 ? s.Substring(0, 62) + "\u2026" : s);      // Windows allows 63 characters
         }
 
@@ -127,39 +133,59 @@ namespace StayDown
             {
                 bool was = activeKey != "", now = key != "";
                 activeKey = key;
+                foreach (Block b in active.Where(b => b.Scheduled)) Targets.Refresh(b.Files);
                 if (was != now)
                 {
-                    Win.GuardProcess(now);
+                    Win.GuardProcess();      // again, for threads that weren't there at startup
                     if (view == View.Presets && !now) view = View.Home;
                     Block due = active.FirstOrDefault(b => b.Scheduled);
-                    if (due != null) Toast(due.Name + " has started", "Keeping " + Names(due.Apps) + " down until " + Clock(due.End) + ".");
+                    if (due != null) Toast(due.Name + " has started", "Keeping " + Names(due.Apps) + Down(due.Mute) + " until " + Clock(due.End) + ".");
                     finished = was && !now && !endedByAdmin;
-                    if (finished) Toast("That\u2019s time", "Everything can come back up.");
+                    PickQuestion();
+                    if (finished) Toast("That\u2019s time", Dice.Next(3) == 0 ? "They\u2019re free. So are you." : "Everything can come back up.");
+                    tries.Clear(); lastCaught = DateTime.UtcNow;
                 }
                 endedByAdmin = false;
                 UpdateTip();
                 if (view == View.Home || view == View.Presets) { confirming = quitting = false; Render(); } else Theme();
             }
+            Sound.KeepMuted(new Targets(active.Where(b => b.Mute).ToArray()));      // also when nothing is running, to bring the sound back
             if (active.Count == 0) return;
-            HashSet<string> names = new HashSet<string>(active.SelectMany(b => b.Apps), StringComparer.OrdinalIgnoreCase);
-            string caught = Win.MinimizeAll(names);
+            string caught = Win.MinimizeAll(new Targets(active.ToArray()));
             if (countdown != null) countdown.Text = Remaining();
-            if (speech == null) return;
             DateTime t = DateTime.UtcNow;
-            if (caught != null && t > quietUntil)      // some apps fight back, so don't stomp on every tick
+            bool stomp = caught != null && t > quietUntil;      // some apps fight back, so don't stomp on every tick
+            string app = null; int times = 0;
+            if (stomp)
             {
-                speech.Text = string.Format(Lines[line++ % Lines.Length], caught);
-                buddy.Stomp();
-                quietUntil = t.AddSeconds(3); lineUntil = t.AddSeconds(6);
+                app = Rules.AppName(caught);
+                tries.TryGetValue(app, out times); tries[app] = ++times;
+                quietUntil = t.AddSeconds(3); lastCaught = t;
             }
-            else if (t > lineUntil) speech.Text = Watching;
+            if (speech == null) return;
+            if (stomp)
+            {
+                string[] say = times % 5 == 0 ? Again : Lines;
+                speech.Text = string.Format(say[line++ % say.Length], app);
+                buddy.Stomp();
+                lineUntil = t.AddSeconds(6);
+            }
+            else if (t > lineUntil)
+            {
+                double calm = (t - lastCaught).TotalMinutes;
+                speech.Text = calm >= 5 && calm % 5 < 0.25 ? "Quiet. I like quiet." : Watching;
+            }
         }
 
         const string Watching = "I\u2019ll keep them down.";
-        static readonly string[] Lines = { "Stay down, {0}.", "Not now, {0}.", "Down you go, {0}." };
+        static readonly string[] Lines = { "Stay down, {0}.", "Not now, {0}.", "Nice try, {0}.", "Down you go, {0}.", "{0}, no.", "We talked about this, {0}.", "Down, boy." };
+        static readonly string[] Again = { "{0} really misses you.", "Persistent, isn\u2019t it." };      // every fifth time
 
-        static string Names(List<string> apps)
+        static string Down(bool mute) { return mute ? " down and muted" : " down"; }
+
+        static string Names(List<string> processes)
         {
+            List<string> apps = Rules.AppNames(processes).ToList();
             return apps.Count < 2 ? string.Join("", apps) : string.Join(", ", apps.Take(apps.Count - 1)) + " and " + apps.Last();
         }
 
@@ -253,6 +279,9 @@ namespace StayDown
             return b;
         }
 
+        // Not Click, which screen readers don't raise when they flip a switch
+        static void OnToggle(ToggleButton b, Action<bool> set) { b.Checked += delegate { set(true); }; b.Unchecked += delegate { set(false); }; }
+
         static T At<T>(T e, double l, double t, double r, double b) where T : FrameworkElement { e.Margin = new Thickness(l, t, r, b); return e; }
 
         static T Dock<T>(T e, Dock d) where T : UIElement { DockPanel.SetDock(e, d); return e; }
@@ -294,18 +323,27 @@ namespace StayDown
         // The buddy sits on a taskbar, with whatever is being kept minimized lined up beside it
         FrameworkElement SceneTop(UIElement words, bool awake, double height)
         {
-            Grid g = new Grid { Height = height };
+            Grid g = new Grid { Height = height, ClipToBounds = true };
             g.SetResourceReference(Panel.BackgroundProperty, "Scene");
             FrameworkElement shelf = new Border { Height = 10, VerticalAlignment = VerticalAlignment.Bottom };
             shelf.SetResourceReference(Border.BackgroundProperty, "Shelf");
             buddy = new Buddy(awake, awake ? 164 : 112);
             buddy.VerticalAlignment = VerticalAlignment.Bottom; buddy.HorizontalAlignment = HorizontalAlignment.Right;
             At(buddy, 0, 0, 24, 9);
-            g.Children.Add(shelf); g.Children.Add(buddy); g.Children.Add(words);
+            g.Children.Add(buddy); g.Children.Add(shelf);      // in front, so the buddy can sink behind it
+            g.Children.Add(words);
             return g;
         }
 
         // ---- home
+
+        // Always about work. Picked when the window opens or a block ends, so it doesn't change while you look at it.
+        void PickQuestion()
+        {
+            int roll = Dice.Next(6);
+            if (finished) question = roll < 2 ? "Good session.\nSame again?" : "Nice work.\nWhat\u2019s next?";
+            else question = roll == 0 ? "What needs\ndoing first?" : roll == 1 ? "What are you\nputting off?" : "What are you\nworking on?";
+        }
 
         UIElement HomePage()
         {
@@ -315,7 +353,7 @@ namespace StayDown
                 page.Children.Add(Dock(At(Stack(Head("Start another preset")), 24, 14, 24, 8), System.Windows.Controls.Dock.Top));
             else
             {
-                TextBlock h = At(Text(finished ? "Nice work.\nWhat\u2019s next?" : "What are you\nworking on?", 25, "Ink", true), 24, 22, 150, 0);
+                TextBlock h = At(Text(question, 25, "Ink", true), 24, 22, 150, 0);
                 page.Children.Add(Dock(SceneTop(h, false, 136), System.Windows.Controls.Dock.Top));
             }
 
@@ -327,7 +365,7 @@ namespace StayDown
             foreach (Preset p in presets)
             {
                 Preset it = p;
-                TextBlock apps = Text(string.Join(", ", p.Apps), 12.5, "Muted"); apps.TextWrapping = TextWrapping.NoWrap; apps.TextTrimming = TextTrimming.CharacterEllipsis;
+                TextBlock apps = Text(string.Join(", ", Rules.AppNames(p.Apps)), 12.5, "Muted"); apps.TextWrapping = TextWrapping.NoWrap; apps.TextTrimming = TextTrimming.CharacterEllipsis;
                 TextBlock name = Text(p.Name, 15, "Ink"); name.FontWeight = FontWeights.SemiBold; name.TextWrapping = TextWrapping.NoWrap; name.TextTrimming = TextTrimming.CharacterEllipsis;
                 Button edit = Btn("Edit", "Link", delegate { OpenEdit(it); });
                 AutomationProperties.SetName(edit, "Edit " + p.Name);
@@ -358,7 +396,7 @@ namespace StayDown
             }
             else if (confirming && chosen != null)
             {
-                p.Children.Add(At(Text("Keep " + Names(chosen.Apps) + " down until " + Clock(DateTime.UtcNow.AddMinutes(minutes)) + "? Only an admin can end it early.", 14, "Ink"), 0, 0, 0, 14));
+                p.Children.Add(At(Text("Keep " + Names(chosen.Apps) + Down(chosen.Mute) + " until " + Clock(DateTime.UtcNow.AddMinutes(minutes)) + "? Only an admin can end it early.", 14, "Ink"), 0, 0, 0, 14));
                 Button yes = Btn("Keep them down", "Go", Start);
                 p.Children.Add(Pair(Btn("Not yet", "Soft", Back), yes));
                 yes.Loaded += delegate { yes.Focus(); };
@@ -366,9 +404,9 @@ namespace StayDown
             else
             {
                 TextBlock len = Text(Hours(minutes), 20, "Ink", true); len.HorizontalAlignment = HorizontalAlignment.Center; len.VerticalAlignment = VerticalAlignment.Center;
-                Button less = Btn("\u2212", "Soft", delegate { minutes = Math.Max(30, minutes - 30); len.Text = Hours(minutes); });
-                Button more = Btn("+", "Soft", delegate { minutes = Math.Min(720, minutes + 30); len.Text = Hours(minutes); });
-                AutomationProperties.SetName(less, "30 minutes less"); AutomationProperties.SetName(more, "30 minutes more");
+                Button less = Btn("\u2212", "Soft", delegate { minutes = Lengths.Where(m => m < minutes).DefaultIfEmpty(minutes).Last(); len.Text = Hours(minutes); });
+                Button more = Btn("+", "Soft", delegate { minutes = Lengths.Where(m => m > minutes).DefaultIfEmpty(minutes).First(); len.Text = Hours(minutes); });
+                AutomationProperties.SetName(less, "Shorter"); AutomationProperties.SetName(more, "Longer");
                 less.Width = more.Width = 46; less.FontSize = more.FontSize = 17; less.Padding = more.Padding = new Thickness(0, 8, 0, 9);
                 DockPanel row = new DockPanel();
                 row.Children.Add(Dock(less, System.Windows.Controls.Dock.Left)); row.Children.Add(Dock(more, System.Windows.Controls.Dock.Right)); row.Children.Add(len);
@@ -388,8 +426,14 @@ namespace StayDown
             Button quit = Btn("Quit", "Link", delegate { if (schedule.On) { notice = null; confirming = false; quitting = true; Render(); } else Quit(); });
             foot.Children.Add(Dock(quit, System.Windows.Controls.Dock.Right));
             p.Children.Add(At(foot, -8, 8, -8, 0));
+            TextBlock built = Text(Built, 11.5, "Muted"); built.HorizontalAlignment = HorizontalAlignment.Center;
+            p.Children.Add(At(built, 0, 6, 0, 0));
             return p;
         }
+
+        // The project file stamps the time of every build
+        static readonly string Built = "Built " + DateTime.Parse(Assembly.GetExecutingAssembly().GetCustomAttributes<AssemblyMetadataAttribute>().First(a => a.Key == "Built").Value,
+            CultureInfo.InvariantCulture).ToString("d MMM yyyy, HH:mm", CultureInfo.InvariantCulture);
 
         string NextUp()
         {
@@ -403,9 +447,10 @@ namespace StayDown
         {
             Preset p = presets.FirstOrDefault(x => x.Id == selectedId);
             if (p == null) return;
-            Session s = new Session { Name = p.Name, Apps = p.Apps.ToList(), EndTicks = DateTime.UtcNow.AddMinutes(minutes).Ticks };
+            Session s = new Session { Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute, EndTicks = DateTime.UtcNow.AddMinutes(minutes).Ticks };
             notice = null;
-            try { unlocked = !Store.AddSession(s); }
+            Targets.Refresh(p.Files);
+            try { unlocked = !Store.AddSession(s) && !Store.Dev; }
             catch (Exception e) { Store.Log(e); unlocked = false; notice = "This block is running, but it couldn\u2019t be saved, so it won\u2019t survive a restart."; }
             sessions.Add(s);
             view = View.Home; confirming = false; finished = false;
@@ -424,7 +469,7 @@ namespace StayDown
 
             // Apps lie on the shelf next to the buddy
             WrapPanel tiles = new WrapPanel { VerticalAlignment = VerticalAlignment.Bottom, MaxWidth = 190, HorizontalAlignment = HorizontalAlignment.Left };
-            foreach (string a in order.SelectMany(b => b.Apps).Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (string a in Rules.AppNames(order.SelectMany(b => b.Apps)))
             {
                 TextBlock t = Text(a, 12.5, "Ink"); t.TextWrapping = TextWrapping.NoWrap;
                 Border tile = new Border { Child = t, CornerRadius = new CornerRadius(7, 7, 0, 0), Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 5, 5, 0) };
@@ -443,6 +488,7 @@ namespace StayDown
             page.Children.Add(Dock(At(lines, 24, 18, 24, 0), System.Windows.Controls.Dock.Top));
             Grid scene = (Grid)SceneTop(tiles, true, double.NaN);
             scene.Children.Add(Bubble());
+            buddy.FedUp += delegate { speech.Text = "Fine. I\u2019ll go down too."; lineUntil = DateTime.UtcNow.AddSeconds(4); };
             page.Children.Add(scene);
             return page;
         }
@@ -486,9 +532,12 @@ namespace StayDown
         {
             notice = null; draftIsNew = p == null;
             draft = p == null ? new Preset { Id = Guid.NewGuid().ToString("N"), Name = "", Apps = new List<string>() }
-                              : new Preset { Id = p.Id, Name = p.Name, Apps = p.Apps.ToList() };
+                              : new Preset { Id = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute };
             Go(View.Edit);
         }
+
+        // Null rather than empty, so a schedule saved without any still compares as unchanged
+        static List<AppFile> Copy(List<AppFile> files) { return files == null || files.Count == 0 ? null : files.ToList(); }
 
         FrameworkElement Head(string s) { return At(Text(s, 25, "Ink", true), 0, 0, 0, 0); }
 
@@ -502,33 +551,50 @@ namespace StayDown
             if (draftIsNew && draft.Name == "" && draft.Apps.Count == 0) name.Loaded += delegate { name.Focus(); };
 
             WrapPanel mine = new WrapPanel();
-            foreach (string a in draft.Apps)
+            foreach (string a in Rules.AppNames(draft.Apps))
             {
                 string app = a;
-                Button x = Btn(app + "  \u00D7", "Soft", delegate { draft.Apps.Remove(app); notice = null; Render(); });
-                AutomationProperties.SetName(x, "Remove " + app); x.ToolTip = "Remove";
+                Predicate<string> same = n => Rules.AppName(n).Equals(app, StringComparison.OrdinalIgnoreCase);
+                Button x = Btn(app + "  \u00D7", "Soft", delegate
+                {
+                    draft.Apps.RemoveAll(same);
+                    if (draft.Files != null) draft.Files.RemoveAll(f => same(f.Name));
+                    notice = null; Render();
+                });
+                IEnumerable<string> paths = (draft.Files ?? new List<AppFile>()).Where(f => same(f.Name)).Select(f => f.Path);
+                AutomationProperties.SetName(x, "Remove " + app); x.ToolTip = string.Join("\n", new[] { "Remove" }.Concat(paths));
                 x.Padding = new Thickness(11, 6, 11, 7); mine.Children.Add(At(x, 0, 0, 6, 6));
             }
-            if (draft.Apps.Count == 0) mine.Children.Add(Text("None yet. Pick from the open apps, or type a name.", 13, "Muted"));
+            if (draft.Apps.Count == 0) mine.Children.Add(Text("None yet. Pick from the open apps, type a name, or browse for the file.", 13, "Muted"));
+
+            ToggleButton mute = new ToggleButton { IsChecked = draft.Mute, IsEnabled = !waiting }; mute.SetResourceReference(StyleProperty, "Switch");
+            AutomationProperties.SetName(mute, "Mute them too");
+            OnToggle(mute, on => draft.Mute = on);
+            TextBlock muteTitle = Text("Mute them too", 14, "Ink"); muteTitle.FontWeight = FontWeights.SemiBold;
+            DockPanel quiet = new DockPanel();
+            quiet.Children.Add(Dock(At(mute, 10, 0, 0, 0), System.Windows.Controls.Dock.Right));
+            quiet.Children.Add(Stack(muteTitle, Text("Their sound comes back when the block ends.", 13, "Muted")));
 
             TextBox typed = new TextBox { IsEnabled = !waiting }; AutomationProperties.SetName(typed, "App name to add");
-            Action addTyped = delegate { if (AddApp(typed.Text)) Render(); };
+            Action addTyped = delegate { if (AddTyped(typed.Text)) Render(); };
             typed.KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Enter) { e.Handled = true; addTyped(); } };
             Button add = Btn("Add", "Soft", addTyped);
             DockPanel row = new DockPanel();
+            row.Children.Add(Dock(At(Btn("Browse\u2026", "Soft", Browse), 8, 0, 0, 0), System.Windows.Controls.Dock.Right));
             row.Children.Add(Dock(At(add, 8, 0, 0, 0), System.Windows.Controls.Dock.Right)); row.Children.Add(typed);
 
             WrapPanel open = new WrapPanel();
-            foreach (string a in Win.OpenApps().Where(n => !draft.Apps.Contains(n, StringComparer.OrdinalIgnoreCase)))
+            IEnumerable<string> others = Win.OpenApps().Where(n => !draft.Apps.Contains(n, StringComparer.OrdinalIgnoreCase));
+            foreach (string a in Rules.AppNames(others).OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
             {
                 string app = a;
-                Button b = Btn("+ " + app, "Soft", delegate { if (AddApp(app)) Render(); });
+                Button b = Btn("+ " + app, "Soft", delegate { PickOpen(app); });
                 b.Padding = new Thickness(11, 6, 11, 7); open.Children.Add(At(b, 0, 0, 6, 6));
             }
             if (open.Children.Count == 0) open.Children.Add(Text("No other apps are open.", 13, "Muted"));
 
-            StackPanel body = Stack(Head(draftIsNew ? "New preset" : "Edit preset"), Label("Name"), name, Label("Apps to keep down"), mine,
-                                    Label("Open right now"), open, Label("Add by name, like foobar2000"), row);
+            StackPanel body = Stack(Head(draftIsNew ? "New preset" : "Edit preset"), Label("Name"), name, Label("Apps to keep down"), mine, At(quiet, 0, 12, 0, 0),
+                                    Label("Open right now"), open, Label("Add by name, like discord, or find its file"), row);
             if (!draftIsNew)
             {
                 Button del = Btn("Delete this preset", "Link", AskDelete); del.HorizontalAlignment = HorizontalAlignment.Left;
@@ -555,14 +621,66 @@ namespace StayDown
             return page;
         }
 
-        bool AddApp(string raw)
+        // For a name someone typed, which could be a process, an app's title or a typo
+        bool AddTyped(string raw)
         {
             string app = Rules.CleanApp(raw);
             if (app == "") return false;
             notice = null;
             try { Rules.CheckApp(app); } catch (UserError e) { notice = e.Message; return true; }
-            if (!draft.Apps.Contains(app, StringComparer.OrdinalIgnoreCase)) draft.Apps.Add(app);
+            List<string> names = Rules.ProcessesFor(app);
+            if (names.Any(n => Win.RunningPaths(n).Count > 0)) { AddApp(app); return true; }
+
+            List<Exe> found = Installed.Find(names, app).Where(e => Rules.CanBlock(e.Name)).ToList();
+            bool known = Rules.IsListed(app);
+            // "OBS Studio" is only the title of a shortcut. The process to look for is obs64.
+            if (known || found.Count == 0 || found.Any(e => names.Contains(e.Name, StringComparer.OrdinalIgnoreCase))) AddApp(app);
+            foreach (Exe e in found) { AddName(e.Name); AddFile(e); }
+            if (!known && found.Count == 0) notice = "Added, but there\u2019s no sign of \u201C" + app + "\u201D on this PC. Check the spelling, or browse for its file.";
             return true;
+        }
+
+        void PickOpen(string app)
+        {
+            notice = null;
+            try { Rules.CheckApp(app); AddApp(app); } catch (UserError e) { notice = e.Message; }
+            Render();
+        }
+
+        void AddApp(string app)
+        {
+            foreach (string n in Rules.ProcessesFor(app))
+            {
+                AddName(n);
+                foreach (string path in Win.RunningPaths(n)) AddFile(new Exe(path));
+            }
+        }
+
+        void AddName(string process)
+        {
+            if (!draft.Apps.Contains(process, StringComparer.OrdinalIgnoreCase)) draft.Apps.Add(process);
+        }
+
+        void AddFile(Exe e)
+        {
+            if (e.Print == "") return;
+            if (draft.Files == null) draft.Files = new List<AppFile>();
+            if (draft.Files.All(f => f.Print != e.Print)) draft.Files.Add(new AppFile { Name = e.Name, Path = e.Path, Print = e.Print });
+        }
+
+        void Browse()
+        {
+            OpenFileDialog pick = new OpenFileDialog { Title = "Choose apps to keep down", Filter = "Apps (*.exe)|*.exe", Multiselect = true };
+            if (pick.ShowDialog(this) != true) return;
+            string problem = null;
+            foreach (Exe e in pick.FileNames.Select(f => new Exe(f)))
+            {
+                try { Rules.CheckApp(e.Name); Rules.CheckApp(e.Original); } catch (UserError u) { problem = u.Message; continue; }
+                AddApp(Rules.AppName(e.Name));
+                AddFile(e);
+            }
+            notice = problem;
+            Render();
         }
 
         void SavePreset()
@@ -614,63 +732,154 @@ namespace StayDown
             foreach (Slot t in s.Slots)
             {
                 Preset p = list.FirstOrDefault(x => x.Id == t.PresetId);
-                n.Slots.Add(new Slot { PresetId = t.PresetId, Name = p == null ? t.Name : p.Name, Apps = (p == null ? t.Apps : p.Apps).ToList(), Days = t.Days.ToList(), Start = t.Start, End = t.End });
+                n.Slots.Add(new Slot { PresetId = t.PresetId, Name = p == null ? t.Name : p.Name, Apps = (p == null ? t.Apps : p.Apps).ToList(), Files = Copy(p == null ? t.Files : p.Files), Mute = p == null ? t.Mute : p.Mute, Days = t.Days.ToList(), Start = t.Start, End = t.End });
             }
             return n;
         }
 
         void SendSchedule(Schedule s, Action after, string refused)
         {
-            AskAdmin("schedule " + Convert.ToBase64String(Encoding.UTF8.GetBytes(Store.ToJson(s))), delegate { schedule = Store.LoadSchedule(); after(); }, refused);
+            AskAdmin("schedule " + Store.Pack(Store.ToJson(s)), delegate { schedule = Store.LoadSchedule(); after(); }, refused);
         }
 
         // ---- schedule
 
-        void OpenTimes() { notice = null; draftTimes = WithCurrentPresets(schedule, presets); Go(View.Times); }
+        void OpenTimes() { notice = null; draftTimes = WithCurrentPresets(schedule, presets); picked = null; Go(View.Times); }
 
         UIElement TimesPage()
         {
-            ToggleButton sw = new ToggleButton { IsChecked = draftTimes.On, IsEnabled = !waiting }; sw.SetResourceReference(StyleProperty, "Switch");
-            AutomationProperties.SetName(sw, "Run on a schedule");
-            sw.Click += delegate { draftTimes.On = sw.IsChecked == true; };
+            ToggleButton sw = new ToggleButton { IsChecked = draftTimes.On, IsEnabled = !waiting, VerticalAlignment = VerticalAlignment.Center }; sw.SetResourceReference(StyleProperty, "Switch");
+            AutomationProperties.SetName(sw, "Run on a schedule"); sw.ToolTip = "Run on a schedule";
+            OnToggle(sw, on => draftTimes.On = on);
             DockPanel top = new DockPanel();
-            TextBlock l = Text("Run on a schedule", 15, "Ink"); l.FontWeight = FontWeights.SemiBold; l.VerticalAlignment = VerticalAlignment.Center;
-            top.Children.Add(Dock(sw, System.Windows.Controls.Dock.Right)); top.Children.Add(l);
+            top.Children.Add(Dock(sw, System.Windows.Controls.Dock.Right)); top.Children.Add(Head("Schedule"));
 
             DockPanel zone = new DockPanel();
-            TextBlock where = Text(ZoneName(Rules.Zone(draftTimes.TimeZone)), 13, "Muted"); where.TextWrapping = TextWrapping.NoWrap; where.TextTrimming = TextTrimming.CharacterEllipsis;
-            TextBlock zoneTitle = Text("Time zone", 15, "Ink"); zoneTitle.FontWeight = FontWeights.SemiBold;
-            Button change = Btn("Change", "Soft", delegate { notice = null; Go(View.Zones); });
+            TextBlock where = Text("Times in " + ZoneName(Rules.Zone(draftTimes.TimeZone)), 13, "Muted"); where.TextWrapping = TextWrapping.NoWrap; where.TextTrimming = TextTrimming.CharacterEllipsis;
+            where.VerticalAlignment = VerticalAlignment.Center;
+            Button change = Btn("Change", "Link", delegate { notice = null; Go(View.Zones); });
             AutomationProperties.SetName(change, "Change time zone");
-            change.VerticalAlignment = VerticalAlignment.Center;
-            zone.Children.Add(Dock(At(change, 10, 0, 0, 0), System.Windows.Controls.Dock.Right)); zone.Children.Add(Stack(zoneTitle, where));
+            zone.Children.Add(Dock(At(change, 6, 0, -8, 0), System.Windows.Controls.Dock.Right)); zone.Children.Add(where);
 
-            StackPanel body = Stack(Head("Schedule"), At(top, 0, 18, 0, 0), At(zone, 0, 16, 0, 0),
-                                    At(Text("Times stay in this zone, even when you travel. Saving asks for your admin sign-in.", 13, "Muted"), 0, 12, 0, 14));
-            foreach (Slot t in draftTimes.Slots) body.Children.Add(SlotBox(t));
-            Button add = Btn("Add a time", "Link", delegate
-            {
-                Preset p = presets.FirstOrDefault();
-                if (p == null) { notice = "Make a preset first, then add a time for it."; Render(); return; }
-                notice = null;
-                draftTimes.Slots.Add(new Slot { PresetId = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Days = new List<string>(), Start = "13:30", End = "16:00" });
-                Render();
-            });
-            add.HorizontalAlignment = HorizontalAlignment.Left; body.Children.Add(At(add, -8, 0, 0, 0));
+            if (!draftTimes.Slots.Contains(picked)) picked = draftTimes.Slots.FirstOrDefault();
+            StackPanel body = Stack(top, At(zone, 0, 4, 0, 8), Week(),
+                                    At(picked == null ? Text("Nothing planned yet. Click a day to add a time.", 14, "Ink") : SlotBox(picked), 0, 12, 0, 0));
+            Button add = Btn("Add a time", "Link", delegate { AddTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, Rules.Zone(draftTimes.TimeZone)).DayOfWeek.ToString().Substring(0, 3), "13:30", "16:00"); });
+            add.HorizontalAlignment = HorizontalAlignment.Left; body.Children.Add(At(add, -8, 4, 0, 4));
+            body.Children.Add(Text("Times stay in this zone, even when you travel. Saving asks for your admin sign-in.", 13, "Muted"));
             return Page(body, Pair(Btn("Cancel", "Soft", Back), Btn(waiting ? "Waiting for admin" : "Save", "Go", SaveTimes)));
         }
 
-        UIElement SlotBox(Slot t)
+        void AddTime(string day, string start, string end)
+        {
+            Preset p = presets.FirstOrDefault();
+            if (p == null) { notice = "Make a preset first, then add a time for it."; Render(); return; }
+            notice = null;
+            picked = new Slot { PresetId = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute, Days = new List<string> { day }, Start = start, End = end };
+            draftTimes.Slots.Add(picked);
+            Render();
+        }
+
+        const double HourHeight = 8;
+        static readonly string[] PresetColors = { "#FFCF5C", "#F7A08C", "#8FD0B0", "#9CC4EE", "#C9B3EE" };
+
+        Brush PresetBrush(string id) { return new SolidColorBrush(Look.C(PresetColors[Math.Max(0, presets.FindIndex(p => p.Id == id)) % PresetColors.Length])); }
+
+        // The whole week, with a column for each day. Clicking a block edits it, and clicking a gap adds a time there.
+        UIElement Week()
+        {
+            Grid week = new Grid();
+            week.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); week.RowDefinitions.Add(new RowDefinition { Height = new GridLength(24 * HourHeight) });
+            week.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+            Action<FrameworkElement, int, int> put = delegate(FrameworkElement e, int row, int column) { Grid.SetRow(e, row); Grid.SetColumn(e, column); week.Children.Add(e); };
+
+            foreach (string d in Rules.Days)
+            {
+                week.ColumnDefinitions.Add(new ColumnDefinition());
+                TextBlock head = At(Text(d, 12, "Muted"), 0, 0, 0, 4); head.FontWeight = FontWeights.SemiBold; head.HorizontalAlignment = HorizontalAlignment.Center;
+                put(head, 0, week.ColumnDefinitions.Count - 1);
+                Border back = new Border { CornerRadius = new CornerRadius(6), Margin = new Thickness(1.5, 0, 1.5, 0) }; back.SetResourceReference(Border.BackgroundProperty, "Fill");
+                put(back, 1, week.ColumnDefinitions.Count - 1);
+            }
+            foreach (int hour in new[] { 6, 12, 18 })
+            {
+                put(At(Text(hour.ToString("00") + ":00", 11, "Muted"), 0, hour * HourHeight - 8, 0, 0), 1, 0);
+                Border rule = new Border { Height = 1, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, hour * HourHeight, 0, 0) }; rule.SetResourceReference(Border.BackgroundProperty, "Page");
+                Grid.SetColumnSpan(rule, 7); put(rule, 1, 1);
+            }
+
+            Grid[] columns = new Grid[7];
+            for (int i = 0; i < 7; i++)
+            {
+                string day = Rules.Days[i];
+                Grid column = columns[i] = new Grid { Background = Brushes.Transparent, Cursor = Cursors.Hand, ToolTip = "Add a time here", Margin = new Thickness(1.5, 0, 1.5, 0) };
+                column.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    if (waiting) return;
+                    int hour = Math.Max(0, Math.Min(23, (int)(e.GetPosition(column).Y / HourHeight)));
+                    AddTime(day, hour.ToString("00") + ":00", ((hour + 2) % 24).ToString("00") + ":00");
+                };
+                put(column, 1, i + 1);
+            }
+            drawWeek = delegate { DrawBlocks(columns); };
+            drawWeek();
+            return week;
+        }
+
+        void DrawBlocks(Grid[] columns)
+        {
+            foreach (Grid c in columns) c.Children.Clear();
+            List<Tuple<int, double, double>> drawn = new List<Tuple<int, double, double>>();      // day, start and end hour
+            foreach (Slot t in draftTimes.Slots)
+            {
+                double a, b;
+                try { a = Rules.ParseTime(t.Start).TotalHours; b = Rules.ParseTime(t.End).TotalHours; }
+                catch (UserError) { continue; }      // still being typed
+                if (a == b) continue;
+                foreach (string d in t.Days)
+                {
+                    int day = Array.IndexOf(Rules.Days, d);
+                    if (day < 0) continue;
+                    List<Tuple<int, double, double>> parts = new List<Tuple<int, double, double>> { Tuple.Create(day, a, b > a ? b : 24) };
+                    if (b < a && b > 0) parts.Add(Tuple.Create((day + 1) % 7, 0.0, b));      // runs past midnight
+                    foreach (Tuple<int, double, double> p in parts)
+                    {
+                        int under = drawn.Count(o => o.Item1 == p.Item1 && o.Item2 < p.Item3 && p.Item2 < o.Item3);
+                        columns[p.Item1].Children.Add(BlockButton(t, d, p.Item2, p.Item3, Math.Min(under, 3) * 8));
+                        drawn.Add(p);
+                    }
+                }
+            }
+        }
+
+        // Overlapping blocks are indented, so the ones underneath can still be clicked
+        Button BlockButton(Slot t, string day, double from, double to, double indent)
+        {
+            string label = t.Name + ", " + day + " " + t.Start + " to " + t.End;
+            double height = Math.Max(8, (to - from) * HourHeight - 1);
+            Button b = Btn("", "Block", delegate { picked = t; notice = null; Render(); });
+            b.Height = height; b.VerticalAlignment = VerticalAlignment.Top; b.Background = PresetBrush(t.PresetId);
+            b.Margin = new Thickness(indent, Math.Min(from * HourHeight, 24 * HourHeight - height), 0, 0);
+            b.Content = height < 18 ? null : new TextBlock { Text = t.Name, FontSize = 10.5, TextTrimming = TextTrimming.CharacterEllipsis };
+            if (t == picked) b.SetResourceReference(BorderBrushProperty, "Ink");
+            AutomationProperties.SetName(b, "Edit " + label); b.ToolTip = label;
+            return b;
+        }
+
+        FrameworkElement SlotBox(Slot t)
         {
             WrapPanel which = new WrapPanel(), days = new WrapPanel();
             List<Preset> choices = presets.ToList();
-            if (choices.All(p => p.Id != t.PresetId)) choices.Insert(0, new Preset { Id = t.PresetId, Name = t.Name, Apps = t.Apps });      // its preset is gone
+            if (choices.All(p => p.Id != t.PresetId)) choices.Insert(0, new Preset { Id = t.PresetId, Name = t.Name, Apps = t.Apps, Files = t.Files, Mute = t.Mute });      // its preset is gone
             foreach (Preset p in choices)
             {
                 Preset it = p;
-                RadioButton r = new RadioButton { Content = p.Name, IsChecked = p.Id == t.PresetId, IsEnabled = !waiting };
+                Ellipse dot = new Ellipse { Width = 9, Height = 9, Fill = PresetBrush(p.Id), Stroke = new SolidColorBrush(Look.C("#22304D")), StrokeThickness = 1, Margin = new Thickness(0, 1, 6, 0) };
+                StackPanel tag = new StackPanel { Orientation = Orientation.Horizontal }; tag.Children.Add(dot); tag.Children.Add(new TextBlock { Text = p.Name });
+                RadioButton r = new RadioButton { Content = tag, IsChecked = p.Id == t.PresetId, IsEnabled = !waiting };
+                AutomationProperties.SetName(r, p.Name);
                 r.SetResourceReference(StyleProperty, "Pick");
-                r.Click += delegate { t.PresetId = it.Id; t.Name = it.Name; t.Apps = it.Apps.ToList(); };
+                r.Checked += delegate { t.PresetId = it.Id; t.Name = it.Name; t.Apps = it.Apps.ToList(); t.Files = Copy(it.Files); t.Mute = it.Mute; drawWeek(); };
                 which.Children.Add(r);
             }
             foreach (string d in Rules.Days)
@@ -678,7 +887,7 @@ namespace StayDown
                 string day = d;
                 ToggleButton b = new ToggleButton { Content = d, IsChecked = t.Days.Contains(d), IsEnabled = !waiting, FontSize = 12.5 };
                 b.SetResourceReference(StyleProperty, "Pick"); b.Padding = new Thickness(7, 6, 7, 6); b.Margin = new Thickness(0, 0, 3, 5);
-                b.Click += delegate { if (b.IsChecked == true) t.Days.Add(day); else t.Days.Remove(day); };
+                OnToggle(b, on => { if (on) t.Days.Add(day); else t.Days.Remove(day); drawWeek(); });
                 days.Children.Add(b);
             }
             TextBox from = new TextBox { Text = t.Start, Width = 74, IsEnabled = !waiting }, to = new TextBox { Text = t.End, Width = 74, IsEnabled = !waiting };
@@ -687,13 +896,13 @@ namespace StayDown
             string number = " " + (draftTimes.Slots.IndexOf(t) + 1);
             AutomationProperties.SetName(from, "Start time" + number); AutomationProperties.SetName(to, "End time" + number);
             TextBlock here = Text(HereTimes(t), 13, "Muted");
-            from.TextChanged += delegate { t.Start = from.Text; here.Text = HereTimes(t); }; to.TextChanged += delegate { t.End = to.Text; here.Text = HereTimes(t); };
+            from.TextChanged += delegate { t.Start = from.Text; here.Text = HereTimes(t); drawWeek(); }; to.TextChanged += delegate { t.End = to.Text; here.Text = HereTimes(t); drawWeek(); };
             Button remove = Btn("Remove", "Link", delegate { draftTimes.Slots.Remove(t); notice = null; Render(); });
             AutomationProperties.SetName(remove, "Remove time" + number);
             TextBlock dash = At(Text("to", 14, "Muted"), 9, 0, 9, 0); dash.VerticalAlignment = VerticalAlignment.Center;
             DockPanel row = new DockPanel { LastChildFill = false };
             row.Children.Add(from); row.Children.Add(dash); row.Children.Add(to); row.Children.Add(Dock(remove, System.Windows.Controls.Dock.Right));
-            Border box = new Border { CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 12, 8, 12), Margin = new Thickness(0, 0, 0, 10), Child = Stack(which, days, At(row, 0, 3, 0, 0), SameClock() ? null : At(here, 2, 7, 0, 0)) };
+            Border box = new Border { CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 12, 8, 12), Child = Stack(which, days, At(row, 0, 3, 0, 0), SameClock() ? null : At(here, 2, 7, 0, 0)) };
             box.SetResourceReference(Border.BackgroundProperty, "Fill");
             return box;
         }
@@ -770,7 +979,12 @@ namespace StayDown
                 Rules.CheckSchedule(next);
                 foreach (Slot t in next.Slots) { t.Start = Rules.ParseTime(t.Start).ToString("hh\\:mm"); t.End = Rules.ParseTime(t.End).ToString("hh\\:mm"); }
             }
-            catch (UserError e) { notice = e.Message; Render(); return; }
+            catch (UserError e)
+            {
+                notice = e.Message;
+                picked = draftTimes.Slots.FirstOrDefault(t => !Rules.IsValid(t)) ?? picked;      // open the one that needs fixing
+                Render(); return;
+            }
             SendSchedule(next, delegate { view = View.Home; }, "Not saved. Windows didn\u2019t get an admin sign-in.");
         }
     }

@@ -7,6 +7,8 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>StayDown</AssemblyName>
+    <!-- Matches the name debug builds use in Store.cs -->
+    <AssemblyName Condition="'$(Configuration)' == 'Debug'">StayDown Dev</AssemblyName>
     <RootNamespace>StayDown</RootNamespace>
     <Product>StayDown</Product>
     <AssemblyTitle>StayDown</AssemblyTitle>
@@ -20,6 +22,9 @@
 
   <ItemGroup>
     <Reference Include="System.Runtime.Serialization" />
+    <Reference Include="Microsoft.CSharp" />
+    <!-- Shown on the home screen, to tell which build is running -->
+    <AssemblyMetadata Include="Built" Value="$([System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))" />
     <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
   </ItemGroup>
 

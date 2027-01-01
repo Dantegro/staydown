@@ -52,6 +52,15 @@ namespace StayDown
   <Style x:Key='Link' TargetType='ButtonBase' BasedOn='{StaticResource Base}'>
     <Setter Property='Foreground' Value='{DynamicResource Muted}'/><Setter Property='Padding' Value='8,6'/></Style>
 
+  <Style x:Key='Block' TargetType='ButtonBase'>
+    <Setter Property='Cursor' Value='Hand'/><Setter Property='FocusVisualStyle' Value='{StaticResource Ring}'/>
+    <Setter Property='Foreground' Value='#22304D'/><Setter Property='BorderBrush' Value='Transparent'/><Setter Property='FontWeight' Value='SemiBold'/>
+    <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='ButtonBase'>
+      <Border x:Name='b' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='2' CornerRadius='5' Padding='2,0'>
+        <ContentPresenter VerticalAlignment='Top'/></Border>
+      <ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='b' Property='Opacity' Value='0.86'/></Trigger></ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter></Style>
+
   <Style x:Key='Row' TargetType='RadioButton'>
     <Setter Property='Cursor' Value='Hand'/><Setter Property='FocusVisualStyle' Value='{StaticResource Ring}'/>
     <Setter Property='Foreground' Value='{DynamicResource Ink}'/><Setter Property='Margin' Value='0,0,0,4'/>

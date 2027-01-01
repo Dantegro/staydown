@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Xml;
 using Microsoft.Win32;
 using IOPath = System.IO.Path;
 
@@ -10,14 +12,23 @@ namespace StayDown
 {
     public static class Store
     {
+        // Debug builds get their own name and data, so they run beside the installed app. They need no admin and lock nothing.
+#if DEBUG
+        public const string App = "StayDown Dev";
+        public static readonly bool Dev = true;
+#else
+        public const string App = "StayDown";
+        public static readonly bool Dev = false;
+#endif
+
         // Admin-only folder. The one exception is Sessions, where a standard user may add files but not change or delete them.
-        public static readonly string Shared = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "StayDown");
+        public static readonly string Shared = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), App);
         public static readonly string Sessions = IOPath.Combine(Shared, "sessions");
         public static readonly string ScheduleFile = IOPath.Combine(Shared, "schedule.json");
-        public static readonly string Mine = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StayDown");
+        public static readonly string Mine = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), App);
         public static readonly string PresetsFile = IOPath.Combine(Mine, "presets.json");
-        // Presets from before the app was renamed
-        static readonly string OldPresets = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FocusPresets", "presets.json");
+        public static string LogFolder = Mine;
+        public static readonly string MutedFile = IOPath.Combine(Mine, "muted.json");
 
         public static string ToJson<T>(T value)
         {
@@ -30,8 +41,28 @@ namespace StayDown
 
         public static T FromJson<T>(string json)
         {
-            using (MemoryStream m = new MemoryStream(Encoding.UTF8.GetBytes(json)))
-                return (T)new DataContractJsonSerializer(typeof(T)).ReadObject(m);
+            // Without a depth limit, a file of endless nesting would crash the app past any catch, and the user can add files
+            XmlDictionaryReaderQuotas limits = new XmlDictionaryReaderQuotas();
+            XmlDictionaryReaderQuotas.Max.CopyTo(limits);
+            limits.MaxDepth = 32;
+            using (XmlDictionaryReader r = JsonReaderWriterFactory.CreateJsonReader(Encoding.UTF8.GetBytes(json), limits))
+                return (T)new DataContractJsonSerializer(typeof(T)).ReadObject(r);
+        }
+
+        // For passing JSON on a command line, which Windows limits to about 32,000 characters
+        public static string Pack(string json)
+        {
+            using (MemoryStream m = new MemoryStream())
+            {
+                using (GZipStream z = new GZipStream(m, CompressionMode.Compress)) { byte[] b = Encoding.UTF8.GetBytes(json); z.Write(b, 0, b.Length); }
+                return Convert.ToBase64String(m.ToArray());
+            }
+        }
+
+        public static string Unpack(string packed)
+        {
+            using (GZipStream z = new GZipStream(new MemoryStream(Convert.FromBase64String(packed)), CompressionMode.Decompress))
+            using (StreamReader r = new StreamReader(z, Encoding.UTF8)) return r.ReadToEnd();
         }
 
         public static void Write(string path, string text)
@@ -49,16 +80,18 @@ namespace StayDown
             try { Directory.CreateDirectory(Mine); } catch (Exception e) { Log(e); }
             first = !File.Exists(PresetsFile);
             List<Preset> list = null;
-            string source = first ? OldPresets : PresetsFile;
-            if (File.Exists(source))
+            if (!first)
             {
-                try { list = FromJson<PresetFile>(File.ReadAllText(source)).Presets; }
-                catch (Exception e) { Log(e); notice = "Your saved presets couldn\u2019t be read, so you\u2019re seeing the starter ones."; }
+                try { list = FromJson<PresetFile>(File.ReadAllText(PresetsFile)).Presets; }
+                catch (Exception e) { Log(e); notice = "Your saved presets couldn\u2019t be read, so the list is empty."; }
             }
-            if (list == null)
-                list = new List<Preset> { new Preset { Name = "Trading", Apps = new List<string> { "brave", "steam", "steamwebhelper" } } };
+            if (list == null) list = new List<Preset>();
             list.RemoveAll(p => p == null || string.IsNullOrWhiteSpace(p.Name) || p.Apps == null);
-            foreach (Preset p in list) p.Apps.RemoveAll(string.IsNullOrWhiteSpace);
+            foreach (Preset p in list)
+            {
+                p.Apps.RemoveAll(string.IsNullOrWhiteSpace);
+                if (p.Files != null) p.Files.RemoveAll(f => f == null || string.IsNullOrEmpty(f.Name) || string.IsNullOrEmpty(f.Print));
+            }
             foreach (Preset p in list) if (string.IsNullOrEmpty(p.Id)) p.Id = Guid.NewGuid().ToString("N");
             if (first)
             {
@@ -73,12 +106,17 @@ namespace StayDown
         public static Schedule LoadSchedule()
         {
             Schedule s = null;
-            try { if (File.Exists(ScheduleFile)) { s = FromJson<Schedule>(File.ReadAllText(ScheduleFile)); if (s.Slots != null) Rules.CheckSchedule(s); } }
+            try
+            {
+                if (File.Exists(ScheduleFile))
+                {
+                    s = FromJson<Schedule>(File.ReadAllText(ScheduleFile));
+                    if (s.Slots == null) s.Slots = new List<Slot>();
+                    Rules.CheckSchedule(s);
+                }
+            }
             catch (Exception e) { Log(e); s = null; }
-            if (s == null) s = new Schedule { TimeZone = TimeZoneInfo.Local.Id };
-            if (string.IsNullOrEmpty(s.TimeZone)) s.TimeZone = Rules.London;
-            if (s.Slots == null) s.Slots = new List<Slot>();
-            return s;
+            return s ?? new Schedule { TimeZone = TimeZoneInfo.Local.Id, Slots = new List<Slot>() };
         }
 
         public static List<Session> LoadSessions()
@@ -90,19 +128,69 @@ namespace StayDown
                 try
                 {
                     Session s = FromJson<Session>(File.ReadAllText(f));
-                    if (s.Apps != null && s.EndTicks > DateTime.UtcNow.Ticks && s.EndTicks <= DateTime.MaxValue.Ticks) list.Add(s);
+                    if (s.Apps != null) s.Apps.RemoveAll(string.IsNullOrWhiteSpace);      // the user can add files here, so expect anything
+                    if (s.Apps != null && s.Apps.Count > 0 && s.EndTicks > DateTime.UtcNow.Ticks && s.EndTicks <= DateTime.MaxValue.Ticks) list.Add(s);
                 }
                 catch (Exception e) { Log(e); }
             }
             return list;
         }
 
+        // Only the guard has the rights for this. It waits a day, in case the PC started up with its clock wrong.
+        public static void DeleteFinished(DateTime utcNow)
+        {
+            if (!Directory.Exists(Sessions)) return;
+            foreach (string f in Directory.GetFiles(Sessions, "*.json"))
+            {
+                try
+                {
+                    long end;
+                    try { end = FromJson<Session>(File.ReadAllText(f)).EndTicks; }
+                    catch (Exception) { end = File.GetLastWriteTimeUtc(f).Ticks; }      // junk, or still being written
+                    if (end < utcNow.AddDays(-1).Ticks) File.Delete(f);
+                }
+                catch (Exception e) { Log(e); }
+            }
+        }
+
+        // Exes recognized by name in earlier blocks. They share the sessions folder because a standard user can't delete from it.
+        public static List<AppFile> LoadKnown()
+        {
+            List<AppFile> list = new List<AppFile>();
+            try
+            {
+                foreach (string path in Directory.GetFiles(Sessions, "*.known"))
+                {
+                    try
+                    {
+                        AppFile f = FromJson<AppFile>(File.ReadAllText(path));
+                        if (!string.IsNullOrEmpty(f.Name) && !string.IsNullOrEmpty(f.Print)) list.Add(f);
+                    }
+                    catch (Exception e) { Log(e); }
+                }
+            }
+            catch (Exception e) { Log(e); }
+            return list;
+        }
+
+        public static void SaveKnown(AppFile file)
+        {
+            try { AddFile(".known", ToJson(file)); }
+            catch (Exception e) { Log(e); }
+        }
+
+        static string AddFile(string extension, string json)
+        {
+            string path = IOPath.Combine(Sessions, Guid.NewGuid().ToString("N") + extension);
+            byte[] data = Encoding.UTF8.GetBytes(json);
+            using (FileStream f = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) f.Write(data, 0, data.Length);
+            return path;
+        }
+
         // Returns true if Windows refuses to let this account change the file afterwards
         public static bool AddSession(Session s)
         {
-            string path = IOPath.Combine(Sessions, Guid.NewGuid().ToString("N") + ".json");
-            byte[] data = Encoding.UTF8.GetBytes(ToJson(s));
-            using (FileStream f = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) f.Write(data, 0, data.Length);
+            string path = AddFile(".json", ToJson(s));
             try { using (new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) { } return false; }
             catch (UnauthorizedAccessException) { return true; }
         }
@@ -110,7 +198,7 @@ namespace StayDown
         // Remembers that the user quit, so the every-minute relaunch leaves the app closed until a block is due.
         // Volatile, so Windows forgets it at sign-out and the app starts normally next time.
         // The user can change this key, so trouble with it must never stop the app from starting.
-        const string QuitKey = @"Software\StayDown";
+        const string QuitKey = @"Software\" + App;
         public static bool HasQuit
         {
             get
@@ -133,8 +221,8 @@ namespace StayDown
         {
             try
             {
-                Directory.CreateDirectory(Mine);
-                string path = IOPath.Combine(Mine, "error.log");
+                Directory.CreateDirectory(LogFolder);
+                string path = IOPath.Combine(LogFolder, "error.log");
                 if (File.Exists(path) && new FileInfo(path).Length > 200000) File.Delete(path);
                 File.AppendAllText(path, DateTime.Now.ToString("s") + " " + e + Environment.NewLine);
             }

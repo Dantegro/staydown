@@ -20,6 +20,9 @@ namespace StayDown
         readonly TranslateTransform jump = new TranslateTransform();
         readonly ScaleTransform squash = new ScaleTransform();
         UIElement peekEye, peekLid;
+        int pokes; DateTime lastPoke, sulkUntil;
+
+        public event Action FedUp;      // poked too many times in a row
 
         public Buddy(bool awake, double size)
         {
@@ -78,11 +81,24 @@ namespace StayDown
 
         void Poke()
         {
+            DateTime now = DateTime.UtcNow;
+            if (now < sulkUntil) return;
+            pokes = now - lastPoke < TimeSpan.FromSeconds(1.5) ? pokes + 1 : 1;
+            lastPoke = now;
+            if (pokes == 8) { Sulk(now); return; }
             Hop(9, 0.94);
             if (peekEye == null) return;
             // One eye opens to see who that was
             Once(peekEye, OpacityProperty, 0, 0, 0.1, 1, 1.5, 1, 1.6, 0);
             Once(peekLid, OpacityProperty, 0, 1, 0.1, 0, 1.5, 0, 1.6, 1);
+        }
+
+        // Goes down behind the taskbar for a few seconds
+        void Sulk(DateTime now)
+        {
+            pokes = 0; sulkUntil = now.AddSeconds(4);
+            Once(jump, TranslateTransform.YProperty, 0, 0, 0.15, -8, 0.5, 120, 3.4, 120, 3.8, -6, 4, 0);
+            if (FedUp != null) FedUp();
         }
 
         void Hop(double height, double flat)

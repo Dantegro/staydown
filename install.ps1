@@ -6,16 +6,12 @@
 param([string]$User, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 $task = 'StayDown'
+$guard = 'StayDown Guard'
 $dir = Join-Path $env:ProgramFiles 'StayDown'
 $data = Join-Path $env:ProgramData 'StayDown'
 $programs = [Environment]::GetFolderPath('CommonPrograms')
 $link = Join-Path $programs 'StayDown.lnk'
 $exe = Join-Path $dir 'StayDown.exe'
-
-# The app used to be called Focus Presets
-$oldTask = 'Focus Presets'
-$oldData = Join-Path $env:ProgramData 'focus-presets'
-$oldPaths = (Join-Path $env:ProgramFiles 'focus-presets'), $oldData, (Join-Path $programs 'Focus Presets.lnk')
 
 function Get-DesktopUser {
     # An elevated window can belong to another account, so ask who owns the desktop (explorer) in this session
@@ -28,17 +24,35 @@ function Get-DesktopUser {
     throw 'Could not tell who is signed in. Run this again with -User "PC-NAME\username".'
 }
 
+function Remove-Task([string]$Name) {
+    if (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $Name
+        Unregister-ScheduledTask -TaskName $Name -Confirm:$false
+    }
+}
+
 function Stop-Everything {
     # Tasks first, or their every-minute relaunch could bring the old version back
-    foreach ($t in $task, $oldTask) {
-        if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
-            Stop-ScheduledTask -TaskName $t
-            Unregister-ScheduledTask -TaskName $t -Confirm:$false
-        }
-    }
-    Get-CimInstance Win32_Process -Filter "Name='StayDown.exe' OR Name='FocusPresets.exe'" |
+    Remove-Task $guard
+    Remove-Task $task
+    Get-CimInstance Win32_Process -Filter "Name='StayDown.exe'" |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 1
+}
+
+function Restore-Sound {
+    # Mutes belong to the user's session and outlive the app, so its task runs one last time to undo them
+    if (-not (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) { return }
+    try {
+        [void](Set-ScheduledTask -TaskName $task -Action (New-ScheduledTaskAction -Execute $exe -Argument '--background --unmute'))
+        Stop-ScheduledTask -TaskName $task
+        Get-CimInstance Win32_Process -Filter "Name='StayDown.exe'" |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 1
+        Start-ScheduledTask -TaskName $task
+        $until = (Get-Date).AddSeconds(10)
+        do { Start-Sleep -Milliseconds 500 } while ((Get-ScheduledTask -TaskName $task).State -eq 'Running' -and (Get-Date) -lt $until)
+    } catch { Write-Warning "Could not unmute apps: $_" }
 }
 
 function Remove-Paths([string[]]$Paths) {
@@ -58,8 +72,10 @@ function Remove-Untrusted([string]$Path) {
 }
 
 if ($Uninstall) {
+    Remove-Task $guard      # or it could start the app again while the sound is being restored
+    Restore-Sound
     Stop-Everything
-    Remove-Paths (@($dir, $data, $link) + $oldPaths)
+    Remove-Paths $dir, $data, $link
     Write-Host 'StayDown is removed.'
     return
 }
@@ -89,27 +105,30 @@ Stop-Everything
 [void](New-Item -ItemType Directory -Path $dir -Force)
 Copy-Item -LiteralPath $built -Destination $exe -Force
 
-# 4. Carry over the schedule and any running block from Focus Presets, then remove it
-$oldSchedule = Join-Path $oldData 'schedule.json'
-$schedule = Join-Path $data 'schedule.json'
 # A schedule the user owns was planted: the app only writes it as admin
+$schedule = Join-Path $data 'schedule.json'
 if ((Test-Path -LiteralPath $schedule) -and (Get-OwnerSid $schedule) -eq $sid) { Remove-Item -LiteralPath $schedule -Recurse -Force }
-if ((Test-Path -LiteralPath $oldSchedule) -and -not (Test-Path -LiteralPath $schedule)) { Copy-Item -LiteralPath $oldSchedule -Destination $schedule }
-$oldSessions = Join-Path $oldData 'sessions'
-if (Test-Path -LiteralPath $oldSessions) { Get-ChildItem -LiteralPath $oldSessions -Filter '*.json' | Copy-Item -Destination $sessions -Force }
-Remove-Paths $oldPaths
 
-# 5. Start with Windows, in the user's own session, and relaunch within a minute if it stops
+# 4. Start with Windows, in the user's own session, and relaunch within a minute if it stops
 $action = New-ScheduledTaskAction -Execute $exe -Argument '--background'
+# Backdated so changing time zone cannot pause it
+$everyMinute = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddDays(-2) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $triggers = @(
     (New-ScheduledTaskTrigger -AtLogOn -User $User),
-    # Backdated so changing time zone cannot pause it
-    (New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddDays(-2) -RepetitionInterval (New-TimeSpan -Minutes 1))
+    $everyMinute
 )
 $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 [void](Register-ScheduledTask -TaskName $task -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force)
+
+# 5. The guard: starts the app during a block if the user's own Windows settings stop it, and deletes finished blocks.
+#    It runs as SYSTEM for a moment each minute, and only ever starts this exe, which a standard account can't change.
+$guardAction = New-ScheduledTaskAction -Execute $exe -Argument "--guard $sid"
+$system = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+$brief = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+[void](Register-ScheduledTask -TaskName $guard -Action $guardAction -Trigger $everyMinute -Principal $system -Settings $brief -Force)
 
 $wsh = New-Object -ComObject WScript.Shell
 $lnk = $wsh.CreateShortcut($link)
@@ -120,6 +139,7 @@ $lnk.Save()
 # If the user had quit the app, forget that, or it would close again straight away
 Remove-Paths "Registry::HKEY_USERS\$sid\Software\StayDown"
 Start-ScheduledTask -TaskName $task
+Start-ScheduledTask -TaskName $guard
 Start-Sleep -Seconds 6
 if ((Get-ScheduledTask -TaskName $task).State -eq 'Running') {
     Write-Host 'Installed and running. Open StayDown from the Start menu or the tray.'
@@ -127,3 +147,5 @@ if ((Get-ScheduledTask -TaskName $task).State -eq 'Running') {
     $code = (Get-ScheduledTaskInfo -TaskName $task).LastTaskResult
     Write-Warning "Installed, but not running (result $code). $User must be signed in. Otherwise check AppData\Local\StayDown\error.log in that user's folder."
 }
+$code = (Get-ScheduledTaskInfo -TaskName $guard).LastTaskResult
+if ($code -ne 0) { Write-Warning "The guard isn't working (result $code), so StayDown can be stopped from starting. Check $data\error.log." }
