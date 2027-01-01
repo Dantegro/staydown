@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Threading;
 using System.Xml;
 using Microsoft.Win32;
 using IOPath = System.IO.Path;
@@ -69,8 +70,18 @@ namespace StayDown
         {
             string tmp = path + ".tmp";       // write then swap, so a crash cannot leave half a file
             File.WriteAllText(tmp, text, new UTF8Encoding(false));
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(tmp, path);
+            if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
+        }
+
+        // Backup and antivirus programs can hold a file for a moment, and giving up at once would lose a block until the next restart
+        static string Read(string path)
+        {
+            for (int tries = 1; ; tries++)
+            {
+                try { return File.ReadAllText(path); }
+                catch (IOException) { if (tries == 5 || !File.Exists(path)) throw; }
+                Thread.Sleep(100);
+            }
         }
 
         public static List<Preset> LoadPresets(out bool first, out string notice)
@@ -82,8 +93,14 @@ namespace StayDown
             List<Preset> list = null;
             if (!first)
             {
-                try { list = FromJson<PresetFile>(File.ReadAllText(PresetsFile)).Presets; }
-                catch (Exception e) { Log(e); notice = "Your saved presets couldn\u2019t be read, so the list is empty."; }
+                try { list = FromJson<PresetFile>(Read(PresetsFile)).Presets; }
+                catch (Exception e)
+                {
+                    Log(e); notice = "Your saved presets couldn\u2019t be read, so the list is empty.";
+                    // The next save replaces the file, so keep what was in it
+                    try { File.Copy(PresetsFile, IOPath.Combine(Mine, "presets.damaged.json"), true); notice += " The old file is kept as presets.damaged.json."; }
+                    catch (Exception x) { Log(x); }
+                }
             }
             if (list == null) list = new List<Preset>();
             list.RemoveAll(p => p == null || string.IsNullOrWhiteSpace(p.Name) || p.Apps == null);
@@ -110,7 +127,7 @@ namespace StayDown
             {
                 if (File.Exists(ScheduleFile))
                 {
-                    s = FromJson<Schedule>(File.ReadAllText(ScheduleFile));
+                    s = FromJson<Schedule>(Read(ScheduleFile));
                     if (s.Slots == null) s.Slots = new List<Slot>();
                     Rules.CheckSchedule(s);
                 }
@@ -119,6 +136,7 @@ namespace StayDown
             return s ?? new Schedule { TimeZone = TimeZoneInfo.Local.Id, Slots = new List<Slot>() };
         }
 
+        // Finished ones are included, because the clock can be wrong at startup and corrected later. Rules.Active skips them.
         public static List<Session> LoadSessions()
         {
             List<Session> list = new List<Session>();
@@ -127,9 +145,9 @@ namespace StayDown
             {
                 try
                 {
-                    Session s = FromJson<Session>(File.ReadAllText(f));
+                    Session s = FromJson<Session>(Read(f));
                     if (s.Apps != null) s.Apps.RemoveAll(string.IsNullOrWhiteSpace);      // the user can add files here, so expect anything
-                    if (s.Apps != null && s.Apps.Count > 0 && s.EndTicks > DateTime.UtcNow.Ticks && s.EndTicks <= DateTime.MaxValue.Ticks) list.Add(s);
+                    if (s.Apps != null && s.Apps.Count > 0 && s.EndTicks <= DateTime.MaxValue.Ticks) list.Add(s);
                 }
                 catch (Exception e) { Log(e); }
             }
@@ -145,7 +163,8 @@ namespace StayDown
                 try
                 {
                     long end;
-                    try { end = FromJson<Session>(File.ReadAllText(f)).EndTicks; }
+                    string json = File.ReadAllText(f);      // if this fails, leave the file for later: someone may be holding a running block's file open
+                    try { end = FromJson<Session>(json).EndTicks; }
                     catch (Exception) { end = File.GetLastWriteTimeUtc(f).Ticks; }      // junk, or still being written
                     if (end < utcNow.AddDays(-1).Ticks) File.Delete(f);
                 }

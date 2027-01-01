@@ -40,7 +40,9 @@ namespace StayDown
             try
             {
                 string s = FileVersionInfo.GetVersionInfo(Path).OriginalFilename ?? "";
-                return Rules.CleanApp(s.EndsWith(".mui", StringComparison.OrdinalIgnoreCase) ? s.Substring(0, s.Length - 4) : s);
+                // Newer .NET apps give the name of the dll beside the exe
+                bool extra = s.EndsWith(".mui", StringComparison.OrdinalIgnoreCase) || s.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+                return Rules.CleanApp(extra ? s.Substring(0, s.Length - 4) : s);
             }
             catch (Exception) { return ""; }
         }
@@ -77,12 +79,17 @@ namespace StayDown
     // Finds apps that aren't running, through their Start menu shortcut or the path they registered with Windows
     public static class Installed
     {
+        // Every app with its shortcut's title, which is empty if it has none. Takes a moment, so keep the list to look up several.
+        public static List<KeyValuePair<string, Exe>> All()
+        {
+            return Shortcuts().Concat(Registered().Select(e => new KeyValuePair<string, Exe>("", e))).ToList();
+        }
+
         // Apps whose process name is in the list, or whose shortcut has this title
-        public static List<Exe> Find(List<string> processes, string title)
+        public static List<Exe> Find(List<KeyValuePair<string, Exe>> all, List<string> processes, string title = null)
         {
             StringComparer same = StringComparer.OrdinalIgnoreCase;
-            return Shortcuts().Where(s => processes.Contains(s.Value.Name, same) || same.Equals(s.Key, title)).Select(s => s.Value)
-                .Concat(Registered().Where(e => processes.Contains(e.Name, same)))
+            return all.Where(s => processes.Contains(s.Value.Name, same) || same.Equals(s.Key, title)).Select(s => s.Value)
                 // An updater whose app couldn't be found isn't the app
                 .Where(e => !same.Equals(e.Name, "Update") && e.Path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(e.Path))
                 .GroupBy(e => e.Path, same).Select(g => g.First()).ToList();

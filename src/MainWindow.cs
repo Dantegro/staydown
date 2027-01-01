@@ -32,7 +32,9 @@ namespace StayDown
         string activeKey = "", notice, selectedId;
         View view = View.Home;
         int minutes = 120;
-        static readonly int[] Lengths = new[] { 5, 10, 15, 20 }.Concat(Enumerable.Range(1, 24).Select(n => n * 30)).ToArray();
+        // What the - and + buttons step through, in minutes. Anything in between can be typed.
+        static readonly int[] Lengths = new[] { 1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 45, 60, 90, 120, 150, 180, 210, 240 }
+            .Concat(new[] { 5, 6, 7, 8, 10, 12, 18, 24, 48, 72, 96, 120, 144, 168 }.Select(h => h * 60)).ToArray();
         bool confirming, quitting, waiting, unlocked;
         bool finished, endedByAdmin;                  // how the last block ended
         TextBlock countdown, speech;
@@ -47,6 +49,7 @@ namespace StayDown
         Action<string> setTip; Action<string, string> toast;
         string toastTitle, toastText;
 
+        List<KeyValuePair<string, Exe>> installed;      // looked up once per edit, because it's slow
         Preset draft; bool draftIsNew, deleting;      // preset being edited, and whether we're asking to delete it
         Schedule draftTimes; Slot picked;             // schedule being edited, and the time open in it
         Action drawWeek;                              // redraws the blocks on the timetable
@@ -73,6 +76,8 @@ namespace StayDown
             StateChanged += delegate { Render(); };
             Closing += delegate(object s, CancelEventArgs e) { if (!Program.Exiting) { e.Cancel = true; Hide(); } };
             PreviewKeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape && !waiting) { e.Handled = true; Back(); } };
+            // Holding Enter would press Start and then its confirmation, as each one gets the focus
+            PreviewKeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Enter && e.IsRepeat) e.Handled = true; };
 
             DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(500) };
             timer.Tick += delegate { Tick(); };
@@ -128,7 +133,7 @@ namespace StayDown
         void Tick()
         {
             active = Rules.Active(sessions, schedule, DateTime.UtcNow);
-            string key = string.Join("|", active.Select(b => b.Name + b.Scheduled + (b.Scheduled ? "" : b.End.Ticks.ToString())));
+            string key = string.Join("|", active.Select(b => b.Name + b.Scheduled + b.End.Ticks));
             if (key != activeKey)
             {
                 bool was = activeKey != "", now = key != "";
@@ -150,8 +155,10 @@ namespace StayDown
                 if (view == View.Home || view == View.Presets) { confirming = quitting = false; Render(); } else Theme();
             }
             Sound.KeepMuted(new Targets(active.Where(b => b.Mute).ToArray()));      // also when nothing is running, to bring the sound back
+            Targets targets = new Targets(active.ToArray());
+            Win.RestoreDialogs(targets);      // also when nothing is running, like the sound
             if (active.Count == 0) return;
-            string caught = Win.MinimizeAll(new Targets(active.ToArray()));
+            string caught = Win.MinimizeAll(targets);
             if (countdown != null) countdown.Text = Remaining();
             DateTime t = DateTime.UtcNow;
             bool stomp = caught != null && t > quietUntil;      // some apps fight back, so don't stomp on every tick
@@ -194,7 +201,7 @@ namespace StayDown
             TimeSpan t = active.Max(b => b.End) - DateTime.UtcNow;
             if (t < TimeSpan.Zero) t = TimeSpan.Zero;
             t = TimeSpan.FromSeconds(Math.Ceiling(t.TotalSeconds));
-            return ((int)t.TotalHours) + ":" + t.Minutes.ToString("00") + ":" + t.Seconds.ToString("00");
+            return (t.Days > 0 ? t.Days + "d " + t.Hours.ToString("00") : t.Hours.ToString()) + ":" + t.Minutes.ToString("00") + ":" + t.Seconds.ToString("00");
         }
 
         // ---- navigation
@@ -310,14 +317,15 @@ namespace StayDown
 
         static string Hours(int m)
         {
-            int h = m / 60, r = m % 60;
-            return h == 0 ? r + " min" : r == 0 ? h + (h == 1 ? " hour" : " hours") : h + " h " + r + " min";
+            int d = m / 1440, h = m / 60 % 24, r = m % 60;
+            return string.Join(" ", new[] { d == 0 ? null : d + (d == 1 ? " day" : " days"), h == 0 ? null : h + (h == 1 ? " hour" : " hours"), r == 0 ? null : r + " min" }.Where(x => x != null));
         }
 
         static string Clock(DateTime utc)
         {
             DateTime l = utc.ToLocalTime();
-            return l.ToString(l.Date == DateTime.Now.Date ? "HH:mm" : "ddd HH:mm");
+            int days = (l.Date - DateTime.Now.Date).Days;
+            return l.ToString(days == 0 ? "HH:mm" : days < 7 ? "ddd HH:mm" : "ddd d MMM HH:mm");      // a week away is the same weekday as today
         }
 
         // The buddy sits on a taskbar, with whatever is being kept minimized lined up beside it
@@ -403,16 +411,44 @@ namespace StayDown
             }
             else
             {
-                TextBlock len = Text(Hours(minutes), 20, "Ink", true); len.HorizontalAlignment = HorizontalAlignment.Center; len.VerticalAlignment = VerticalAlignment.Center;
-                Button less = Btn("\u2212", "Soft", delegate { minutes = Lengths.Where(m => m < minutes).DefaultIfEmpty(minutes).Last(); len.Text = Hours(minutes); });
-                Button more = Btn("+", "Soft", delegate { minutes = Lengths.Where(m => m > minutes).DefaultIfEmpty(minutes).First(); len.Text = Hours(minutes); });
+                TextBox len = new TextBox { Text = Hours(minutes), MaxLength = 30, IsEnabled = !waiting, FontSize = 20, FontFamily = Display, FontWeight = FontWeights.SemiBold,
+                    TextAlignment = TextAlignment.Center, Padding = new Thickness(4, 8, 4, 4) };
+                AutomationProperties.SetName(len, "Timer length");
+                TextBlock hint = Text("", 12.5, "Muted"); hint.HorizontalAlignment = HorizontalAlignment.Center;
+                // A length that makes no sense goes back to the last good one
+                Action read = delegate { minutes = Rules.ParseLength(len.Text) ?? minutes; len.Text = Hours(minutes); };
+                Button less = Btn("\u2212", "Soft", delegate { read(); minutes = Lengths.Where(m => m < minutes).DefaultIfEmpty(minutes).Last(); len.Text = Hours(minutes); });
+                Button more = Btn("+", "Soft", delegate { read(); minutes = Lengths.Where(m => m > minutes).DefaultIfEmpty(minutes).First(); len.Text = Hours(minutes); });
                 AutomationProperties.SetName(less, "Shorter"); AutomationProperties.SetName(more, "Longer");
                 less.Width = more.Width = 46; less.FontSize = more.FontSize = 17; less.Padding = more.Padding = new Thickness(0, 8, 0, 9);
                 DockPanel row = new DockPanel();
-                row.Children.Add(Dock(less, System.Windows.Controls.Dock.Left)); row.Children.Add(Dock(more, System.Windows.Controls.Dock.Right)); row.Children.Add(len);
-                p.Children.Add(At(row, 0, 0, 0, 10));
-                Button go = Btn(chosen == null ? "Start" : "Start " + chosen.Name, "Go", delegate { notice = null; confirming = true; Render(); });
-                go.IsEnabled = chosen != null;
+                row.Children.Add(Dock(less, System.Windows.Controls.Dock.Left)); row.Children.Add(Dock(more, System.Windows.Controls.Dock.Right)); row.Children.Add(At(len, 8, 0, 8, 0));
+                p.Children.Add(At(row, 0, 0, 0, 6));
+                p.Children.Add(At(hint, 0, 0, 0, 12));
+                Button go = Btn(chosen == null ? "Start" : "Start " + chosen.Name, "Go", delegate { read(); notice = null; confirming = true; Render(); });
+                Action check = delegate
+                {
+                    int? typed = Rules.ParseLength(len.Text);
+                    bool wrong = typed == null && len.Text.Trim() != "";
+                    hint.Text = wrong ? "Use minutes, hours or days, up to 7 days" : "Type minutes, or a time like 1h 30m or 2 days";
+                    hint.SetResourceReference(TextBlock.ForegroundProperty, wrong ? "Warn" : "Muted");
+                    AutomationProperties.SetHelpText(len, hint.Text);
+                    go.IsEnabled = typed != null && chosen != null;
+                    less.IsEnabled = !waiting && (typed ?? minutes) > Lengths.First(); more.IsEnabled = !waiting && (typed ?? minutes) < Lengths.Last();
+                };
+                check();
+                len.TextChanged += delegate { check(); };
+                len.LostFocus += delegate { read(); };
+                // Enter only moves on to Start, so a block still takes a deliberate press
+                len.KeyDown += delegate(object s, KeyEventArgs e)
+                {
+                    if (e.Key != Key.Enter) return;
+                    e.Handled = true;
+                    if (Rules.ParseLength(len.Text) != null && !go.Focus()) read();
+                };
+                // The first click selects it all, so typing replaces it
+                len.GotKeyboardFocus += delegate { len.SelectAll(); };
+                len.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { if (!len.IsKeyboardFocusWithin) { len.Focus(); e.Handled = true; } };
                 p.Children.Add(go);
             }
             if (running)
@@ -447,7 +483,7 @@ namespace StayDown
         {
             Preset p = presets.FirstOrDefault(x => x.Id == selectedId);
             if (p == null) return;
-            Session s = new Session { Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute, EndTicks = DateTime.UtcNow.AddMinutes(minutes).Ticks };
+            Session s = new Session { PresetId = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute, EndTicks = DateTime.UtcNow.AddMinutes(minutes).Ticks };
             notice = null;
             Targets.Refresh(p.Files);
             try { unlocked = !Store.AddSession(s) && !Store.Dev; }
@@ -530,7 +566,7 @@ namespace StayDown
 
         void OpenEdit(Preset p)
         {
-            notice = null; draftIsNew = p == null;
+            notice = null; draftIsNew = p == null; installed = null;
             draft = p == null ? new Preset { Id = Guid.NewGuid().ToString("N"), Name = "", Apps = new List<string>() }
                               : new Preset { Id = p.Id, Name = p.Name, Apps = p.Apps.ToList(), Files = Copy(p.Files), Mute = p.Mute };
             Go(View.Edit);
@@ -555,13 +591,18 @@ namespace StayDown
             {
                 string app = a;
                 Predicate<string> same = n => Rules.AppName(n).Equals(app, StringComparison.OrdinalIgnoreCase);
-                Button x = Btn(app + "  \u00D7", "Soft", delegate
+                string file = FileOf(app);
+                Button x = Btn("", "Soft", delegate
                 {
                     draft.Apps.RemoveAll(same);
                     if (draft.Files != null) draft.Files.RemoveAll(f => same(f.Name));
                     notice = null; Render();
                 });
-                IEnumerable<string> paths = (draft.Files ?? new List<AppFile>()).Where(f => same(f.Name)).Select(f => f.Path);
+                StackPanel chip = new StackPanel { Orientation = Orientation.Horizontal };
+                chip.Children.Add(At(AppIcon(file), 0, 0, 7, 0)); chip.Children.Add(new TextBlock { Text = app + "  \u00D7" });
+                x.Content = chip;
+                IEnumerable<string> paths = (draft.Files ?? new List<AppFile>()).Where(f => same(f.Name)).Select(f => f.Path)
+                    .Concat(new[] { file ?? "Its file wasn\u2019t found on this PC" }).Distinct(StringComparer.OrdinalIgnoreCase);
                 AutomationProperties.SetName(x, "Remove " + app); x.ToolTip = string.Join("\n", new[] { "Remove" }.Concat(paths));
                 x.Padding = new Thickness(11, 6, 11, 7); mine.Children.Add(At(x, 0, 0, 6, 6));
             }
@@ -613,6 +654,35 @@ namespace StayDown
             return Page(body, Pair(Btn("Cancel", "Soft", Back), save));
         }
 
+        // The exe an app in the draft stands for: the one saved with it, else one that's running, else an installed one. Null if there's no sign of it.
+        string FileOf(string app)
+        {
+            List<string> names = Rules.ProcessesFor(app);      // the main process comes first
+            string path = names.SelectMany(n => (draft.Files ?? new List<AppFile>()).Where(f => n.Equals(f.Name, StringComparison.OrdinalIgnoreCase)).Select(f => f.Path))
+                .FirstOrDefault(File.Exists) ?? names.SelectMany(Win.RunningPaths).FirstOrDefault();
+            if (path != null) return path;
+            if (installed == null) installed = Installed.All();
+            return Installed.Find(installed, names).OrderBy(e => names.FindIndex(n => n.Equals(e.Name, StringComparison.OrdinalIgnoreCase))).Select(e => e.Path).FirstOrDefault();
+        }
+
+        // The exe's own icon, or a question mark if there is none to show
+        static FrameworkElement AppIcon(string path)
+        {
+            if (path != null)
+                try
+                {
+                    using (System.Drawing.Icon icon = System.Drawing.Icon.ExtractAssociatedIcon(path))
+                    {
+                        Image i = new Image { Source = Imaging.CreateBitmapSourceFromHIcon(icon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions()), Width = 18, Height = 18 };
+                        RenderOptions.SetBitmapScalingMode(i, BitmapScalingMode.HighQuality);
+                        return i;
+                    }
+                }
+                catch (Exception e) { Store.Log(e); }
+            TextBlock none = Text("?", 13, "Muted"); none.Width = 18; none.TextAlignment = TextAlignment.Center; none.VerticalAlignment = VerticalAlignment.Center;
+            return none;
+        }
+
         UIElement Page(UIElement body, UIElement actions)
         {
             DockPanel page = new DockPanel();
@@ -631,7 +701,7 @@ namespace StayDown
             List<string> names = Rules.ProcessesFor(app);
             if (names.Any(n => Win.RunningPaths(n).Count > 0)) { AddApp(app); return true; }
 
-            List<Exe> found = Installed.Find(names, app).Where(e => Rules.CanBlock(e.Name)).ToList();
+            List<Exe> found = Installed.Find(Installed.All(), names, app).Where(e => Rules.CanBlock(e.Name)).ToList();
             bool known = Rules.IsListed(app);
             // "OBS Studio" is only the title of a shortcut. The process to look for is obs64.
             if (known || found.Count == 0 || found.Any(e => names.Contains(e.Name, StringComparer.OrdinalIgnoreCase))) AddApp(app);
@@ -692,9 +762,14 @@ namespace StayDown
             CommitPresets(next, draft.Id, WithCurrentPresets(schedule, new List<Preset> { draft }));
         }
 
-        // Deleting a preset on a live schedule takes its times with it, so say which ones first
+        // Deleting a preset on a live schedule takes its times with it, so say which ones first.
+        // A timer would carry on without its preset, which looks as if the delete didn't work, so that has to end first.
         void AskDelete()
         {
+            if (sessions.Any(s => s.PresetId == draft.Id && s.EndTicks > DateTime.UtcNow.Ticks))
+            {
+                notice = "This preset is running now. You can delete it once the block ends."; Render(); return;
+            }
             if (!schedule.On || schedule.Slots.All(t => t.PresetId != draft.Id)) { DeletePreset(); return; }
             notice = null; deleting = true; Render();
         }

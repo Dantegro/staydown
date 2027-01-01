@@ -33,6 +33,7 @@ namespace StayDown
     [DataContract]
     public class Session
     {
+        [DataMember(Name = "presetId", EmitDefaultValue = false)] public string PresetId;      // missing from older sessions
         [DataMember(Name = "name")] public string Name;
         [DataMember(Name = "apps")] public List<string> Apps;
         [DataMember(Name = "files", EmitDefaultValue = false)] public List<AppFile> Files;

@@ -19,6 +19,7 @@ namespace StayDown
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
         [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
+        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -83,9 +84,12 @@ namespace StayDown
 
         static bool IsMainWindow(IntPtr h)
         {
-            if (!IsWindowVisible(h) || GetWindowTextLength(h) == 0 || IsHiddenStoreWindow(h)) return false;
-            IntPtr owner = GetWindow(h, 4);     // dialogs hide together with the window that owns them
-            return owner == IntPtr.Zero || !IsWindowVisible(owner);
+            if (!IsWindowVisible(h) || IsHiddenStoreWindow(h)) return false;
+            // Most windows without a title are helpers nobody sees, unless they have a minimize button
+            if (GetWindowTextLength(h) == 0 && (GetWindowLong(h, -16) & 0x20000) == 0) return false;
+            // Dialogs hide together with the window that owns them, but one opened after that stays up
+            IntPtr owner = GetWindow(h, 4);
+            return owner == IntPtr.Zero || !IsWindowVisible(owner) || IsIconic(owner);
         }
 
         // A suspended Store app leaves windows behind that count as visible, but Windows doesn't draw them ("cloaked").
@@ -108,6 +112,24 @@ namespace StayDown
             return pid;
         }
 
+        static string Match(Targets targets, IntPtr h, uint pid) { return targets.Match(pid) ?? targets.Match(StoreApp(h)); }
+
+        // Dialogs put down on their own, with their process. They have no taskbar button, and the app behind one can't be used until it's back.
+        static readonly Dictionary<IntPtr, uint> dialogs = new Dictionary<IntPtr, uint>();
+
+        // Call on every tick. Brings back the dialogs of apps that are no longer kept down.
+        public static void RestoreDialogs(Targets targets)
+        {
+            foreach (KeyValuePair<IntPtr, uint> d in dialogs.ToList())
+            {
+                uint pid; GetWindowThreadProcessId(d.Key, out pid);
+                bool same = pid == d.Value;      // or it has closed, and Windows may have reused its handle
+                if (same && Match(targets, d.Key, pid) != null) continue;
+                if (same && IsIconic(d.Key)) ShowWindowAsync(d.Key, 4);      // without taking the focus
+                dialogs.Remove(d.Key);
+            }
+        }
+
         // Returns the name of an app it just put down, or null
         public static string MinimizeAll(Targets targets)
         {
@@ -118,8 +140,11 @@ namespace StayDown
                 uint pid; GetWindowThreadProcessId(h, out pid);
                 if (pid == self) return true;
                 // Minimized ones are checked too, so their exe is known before anyone renames it
-                string name = targets.Match(pid) ?? targets.Match(StoreApp(h));
-                if (name != null && !IsIconic(h)) { ShowWindowAsync(h, 6); caught = name; }
+                string name = Match(targets, h, pid);
+                if (name == null || IsIconic(h)) return true;
+                IntPtr owner = GetWindow(h, 4);
+                if (IsWindowVisible(owner) && IsIconic(owner)) dialogs[h] = pid;
+                ShowWindowAsync(h, 6); caught = name;
                 return true;
             }, IntPtr.Zero);
             return caught;

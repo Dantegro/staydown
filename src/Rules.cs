@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace StayDown
 {
@@ -26,6 +27,26 @@ namespace StayDown
                 throw new UserError("\u201C" + text + "\u201D isn\u2019t a time. Use 24-hour time, like 13:30.");
             return t.TimeOfDay;
         }
+
+        public const int MaxMinutes = 7 * 24 * 60;      // the longest timer
+
+        static readonly Regex Length = new Regex(@"^(?:(?<w>N)\s*w(?:ks?|eeks?)?)?\s*(?:(?<d>N)\s*d(?:ays?)?)?\s*(?:(?<h>N)\s*h(?:(?:ou)?rs?)?)?\s*(?:(?<m>[0-9]+)\s*(?:m(?:in(?:ute)?s?)?)?)?$"
+            .Replace("N", "[0-9]+(?:[.,][0-9]+)?"), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        // Reads a typed length like "90", "1h 30m", "1:30", "1.5 hours" or "2 days". A plain number is minutes. Null if it makes no sense or is out of range.
+        public static int? ParseLength(string text)
+        {
+            text = (text ?? "").Trim();
+            Match clock = Regex.Match(text, "^([0-9]+):([0-5][0-9])$");
+            Match m = clock.Success ? clock : Length.Match(text);
+            if (!m.Success) return null;
+            double total = clock.Success ? Number(m.Groups[1]) * 60 + Number(m.Groups[2])
+                : ((Number(m.Groups["w"]) * 7 + Number(m.Groups["d"])) * 24 + Number(m.Groups["h"])) * 60 + Number(m.Groups["m"]);
+            total = Math.Round(total);
+            return total >= 1 && total <= MaxMinutes ? (int?)total : null;
+        }
+
+        static double Number(Group g) { return g.Success ? double.Parse(g.Value.Replace(',', '.'), CultureInfo.InvariantCulture) : 0; }
 
         public static string CleanApp(string s)
         {

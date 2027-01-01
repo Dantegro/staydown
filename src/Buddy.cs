@@ -134,7 +134,6 @@ namespace StayDown
             DoubleAnimationUsingKeyFrames a = new DoubleAnimationUsingKeyFrames();
             for (int i = 0; i < f.Length; i += 2)
                 a.KeyFrames.Add(new EasingDoubleKeyFrame(f[i + 1], KeyTime.FromTimeSpan(TimeSpan.FromSeconds(f[i])), new SineEase { EasingMode = EasingMode.EaseInOut }));
-            Timeline.SetDesiredFrameRate(a, 20);
             return a;
         }
 
@@ -145,6 +144,7 @@ namespace StayDown
             {
                 DoubleAnimationUsingKeyFrames a = Frames(frames);
                 a.Duration = TimeSpan.FromSeconds(seconds); a.RepeatBehavior = RepeatBehavior.Forever;
+                Timeline.SetDesiredFrameRate(a, 20);      // these never stop, so keep them cheap. One-off moves run at the full rate.
                 // Join the loop where the clock says it is, so redrawing the page doesn't restart it
                 a.BeginTime = TimeSpan.FromSeconds(-(DateTime.UtcNow.TimeOfDay.TotalSeconds % seconds));
                 AnimationClock clock = a.CreateClock();
